@@ -277,6 +277,8 @@ async def handle_chat_stream(request: Request, _=Depends(require_login), system=
     text_in, prefill_in, skip_in = data['text'], prefill, skip_user_message
     images_in, files_in, cont_in = images, files, continue_from
     payload = {'text': text_in, 'images': images or [], 'files': files or [], 'started': started}
+    if data.get('main_composer') is True and not (skip_in or cont_in or prefill_in):
+        payload['composer_text'] = text_in
     # The socket and the turn's head viewer (2026-10-08, second scout wave):
     # a send that has to WAIT does not hold its socket open while it waits -
     # every waiting send held an HTTP/1.1 connection, and six of them (two
@@ -317,6 +319,8 @@ async def handle_chat_stream(request: Request, _=Depends(require_login), system=
         else:
             stream, sid, active_chat = system.llm_chat.begin_stream(exclusive=True)
         stream.operator_lane = True   # a human typed this (private gate + vault touch ride)
+        stream.composer_text = '\n'.join(item.get('composer_text') or ''
+                                         for item in [payload, *(o.payload or {} for o in others)])
         system.web_active_inc()
 
         # Release exactly once (end_stream is idempotent; web_active_dec is a

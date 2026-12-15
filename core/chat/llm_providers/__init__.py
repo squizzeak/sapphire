@@ -148,6 +148,7 @@ class ProviderRegistry(_BaseRegistry):
                 # gemini-2.0-* were shut down 2026-06-01; the only 3.x Pro is
                 # still preview-only.
                 'model_options': {
+                    'gemini-4-neon': 'Gemini 4 Neon',
                     'gemini-3.8-flash': 'Gemini 3.8 Flash',
                     'gemini-3.7-flash': 'Gemini 3.7 Flash',
                     'gemini-3.5-flash': 'Gemini 3.5 Flash',
@@ -328,6 +329,10 @@ class ProviderRegistry(_BaseRegistry):
             'supports_images': config.get('supports_images'),
         }
 
+        if provider_type == 'gemini':
+            llm_config.update(youtube_enabled=config.get('youtube_enabled', False),
+                              youtube_max_urls=config.get('youtube_max_urls', 10),
+                              reasoning_summary=config.get('reasoning_summary'))
         try:
             provider = provider_class(llm_config, request_timeout)
             logger.info(f"Created provider '{provider_key}' [{provider_type}]")

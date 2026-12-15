@@ -547,7 +547,7 @@ class ToolCallingEngine:
             # Extract images if tool returned structured result
             result_str, images = _extract_tool_images(function_result, history or image_sink, provider, function_name)
             if images:
-                tool_images.extend(images)
+                tool_images.extend(dict(img, tool_call_id=tool_call["id"]) for img in images)
                 logger.info(f"[TOOL] {function_name} returned {len(images)} image(s)")
 
             # No history ⇒ the wire copy IS the persisted copy (wire_to_canonical

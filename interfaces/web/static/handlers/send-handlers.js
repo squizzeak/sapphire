@@ -216,6 +216,7 @@ export async function handleSend({ refocus = true, text = null, attach = true } 
         }
     };
     const queueHooks = {
+        mainComposer: !fromCard,
         draftChat,
         onPrivateGate: () => { ctl.gated = true; },   // the server's gate refused (see onPrivateGate below)
         onTicket: (ticket, chat) => {          // every send: its identity, from the first line

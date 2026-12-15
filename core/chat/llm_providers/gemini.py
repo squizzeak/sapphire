@@ -1,251 +1,368 @@
-# llm_providers/gemini.py
-"""
-Google Gemini via its OpenAI-compatible endpoint.
-
-Rebuilt 2026-10-27 on live probes (3.8-flash, 3.5-flash-lite, 2.5-flash), not docs:
-
-- Thinking takes ONE knob: `reasoning_effort` OR `google.thinking_config`. Both
-  is a 400, even a config holding only include_thoughts. We always send the
-  config. In the JSON body it sits at {"extra_body": {"google": ...}}; the SDK's
-  extra_body kwarg flattens one level, so it nests twice here. (One level put
-  `google` at the top: 'Unknown name "google"', the user report.)
-- 3.x+ takes thinking_level; 2.5 refuses levels and takes thinking_budget. A
-  level a model lacks (minimal on 3.8) is a 400: learned once, stepped up, retried.
-- Off: 2.5 Flash honors reasoning_effort "none". 3.x and 2.5 Pro can't stop
-  thinking; "off" there means the least they allow, thoughts hidden.
-- include_thoughts returns thinking inline as <thought>…</thought> at the head
-  of content, the closer sharing a chunk with the answer. Split into thinking
-  events here, so tags never reach history.
-- Tool calls carry extra_content.google.thought_signature (first parallel call
-  only); 3.x 400s a request whose current-turn calls lack it. We replay what came
-  and give calls from another model Google's skip value.
-- usage.completion_tokens leaves thinking out; total doesn't. The gap is thinking.
-"""
-
-import logging
+"""Gemini Interactions. A provider instance belongs to one Sapphire turn."""
+import json
 import re
-from typing import Dict, Any, List, Optional
+from urllib.parse import parse_qs, urlsplit
 
-from core import think as _think
-from .openai_compat import OpenAICompatProvider
+import httpx
 
-logger = logging.getLogger(__name__)
+from .base import BaseProvider, LLMResponse, ToolCall
+from .openai_compat import _shared_http_client
 
-LEVELS = ('minimal', 'low', 'medium', 'high')
-# Google's own reasoning_effort → thinking_budget mapping for 2.5
-BUDGETS = {'minimal': 1024, 'low': 1024, 'medium': 8192, 'high': 24576}
-SKIP_SIGNATURE = 'skip_thought_signature_validator'
-_UNSUPPORTED = ('stop', 'frequency_penalty', 'presence_penalty', 'repeat_penalty',
-                'top_k', 'reasoning_effort')
-_VERSION_RE = re.compile(r'gemini-(\d+)(?:\.(\d+))?')
-_LEVEL_REFUSED_RE = re.compile(r'thinking level (\w+) is not supported', re.IGNORECASE)
-OPEN_T, CLOSE_T = '<thought>', '</thought>'
-
-# model → thinking levels it refused (process lifetime; providers rebuild per turn)
-_REFUSED_LEVELS: Dict[str, set] = {}
+_GOOGLE = "https://generativelanguage.googleapis.com/v1beta"
+_URL = re.compile(r"""https?://[^\s<>"'\x60]+""", re.I)
+_VIDEO = re.compile(r"[\w-]{11}", re.ASCII)
 
 
-def _version(model) -> Optional[tuple]:
-    m = _VERSION_RE.search((model or '').lower())
-    return (int(m.group(1)), int(m.group(2) or 0)) if m else None
+class GeminiError(RuntimeError):
+    """User-visible diagnostic, never a raw provider response."""
 
 
-def _effort(value) -> str:
-    e = str(value or 'medium').lower()
-    if e in LEVELS:
-        return e
-    return 'high' if e in ('xhigh', 'max') else 'medium'
-
-
-def _thinking_config(kwargs) -> dict:
-    google = ((kwargs.get('extra_body') or {}).get('extra_body') or {}).get('google') or {}
-    return google.get('thinking_config') or {}
-
-
-def _count_thinking(usage) -> None:
-    """Fold the hidden thinking gap into completion (OpenAI's convention:
-    reasoning is part of completion) and name it."""
-    if not usage:
-        return
-    gap = ((usage.get('total_tokens') or 0) - (usage.get('prompt_tokens') or 0)
-           - (usage.get('cache_read_tokens') or 0) - (usage.get('completion_tokens') or 0))
-    if gap > 0:
-        usage['completion_tokens'] = (usage.get('completion_tokens') or 0) + gap
-        usage['reasoning_tokens'] = max(usage.get('reasoning_tokens') or 0, gap)
-
-
-class _Thoughts:
-    """Splits streamed content into ('thinking' | 'content', text) pieces.
-    Only a reply that hasn't said anything yet can open a thought; after
-    that a <thought> tag is a word."""
-
-    def __init__(self):
-        self.buf, self.inside, self.said, self.thought = '', False, '', ''
-
-    def _emit(self, out, kind, text):
-        if not text:
-            return
-        out.append((kind, text))
-        if kind == 'thinking':
-            self.thought += text
-        else:
-            self.said += text
-
-    def feed(self, text) -> List[tuple]:
-        self.buf += text or ''
-        out = []
-        while self.buf:
-            if self.inside:
-                at = self.buf.find(CLOSE_T)
-                if at < 0:                                   # hold a partial closer back
-                    keep = next((k for k in range(len(CLOSE_T) - 1, 0, -1)
-                                 if self.buf.endswith(CLOSE_T[:k])), 0)
-                    cut = len(self.buf) - keep
-                    self._emit(out, 'thinking', self.buf[:cut])
-                    self.buf = self.buf[cut:]
-                    break
-                self._emit(out, 'thinking', self.buf[:at])
-                self.buf, self.inside = self.buf[at + len(CLOSE_T):], False
+def _video_ids(text):
+    for match in _URL.finditer(text or ""):
+        try:
+            url = urlsplit(match.group().rstrip(".,;:!?)]}"))
+        except ValueError:
+            continue
+        host = url.netloc.lower()
+        path = url.path.strip("/").split("/")
+        if host == "youtu.be" and len(path) == 1:
+            video = path[0]
+        elif host in ("youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"):
+            if path == ["watch"]:
+                video = parse_qs(url.query).get("v", [""])[0]
+            elif len(path) == 2 and path[0] in ("shorts", "embed"):
+                video = path[1]
+            else:
                 continue
-            lead = self.buf.lstrip()
-            if not self.said.strip():
-                if lead.startswith(OPEN_T):
-                    self.buf, self.inside = lead[len(OPEN_T):], True
-                    continue
-                if OPEN_T.startswith(lead):                  # blank or a partial opener: wait
-                    break
-            self._emit(out, 'content', self.buf)
-            self.buf = ''
-        return out
-
-    def flush(self) -> List[tuple]:
-        out = []
-        self._emit(out, 'thinking' if self.inside else 'content', self.buf)
-        self.buf = ''
-        return out
+        else:
+            continue
+        if _VIDEO.fullmatch(video):
+            yield video
 
 
-class GeminiProvider(OpenAICompatProvider):
-    """Gemini via OpenAI-compatible API with thinking + thought signatures."""
+def _parts(content):
+    from core.images import wire_safe
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}] if content else []
+    parts = []
+    for block in content or []:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "text" and block.get("text"):
+            parts.append({"type": "text", "text": block["text"]})
+        elif block.get("type") == "image" and block.get("data"):
+            data, mime = wire_safe(block["data"], block.get("media_type", "image/jpeg"))
+            parts.append({"type": "image", "data": data, "mime_type": mime})
+    return parts
 
+
+def _history(messages):
+    """Rebuild ordinary chat context without replaying previous native calls."""
+    steps = []
+    receipts = {m.get("tool_call_id") for m in messages if m.get("role") == "tool"}
+    for msg in messages:
+        role = msg.get("role")
+        if role not in ("user", "assistant", "tool"):
+            continue
+        if any(call.get("id") not in receipts for call in msg.get("tool_calls") or []):
+            continue
+        parts = _parts(msg.get("content"))
+        if role == "tool":
+            # Historical receipts are context only. Never manufacture signed steps.
+            parts.insert(0, {"type": "text", "text": f"[Earlier tool result: {msg.get('name', 'tool')}]"})
+        if role == "user":
+            parts.extend({"type": "video", "uri": f"https://www.youtube.com/watch?v={vid}"}
+                         for vid in msg.get("_gemini_videos", ()))
+        if not parts:
+            continue
+        kind = "model_output" if role == "assistant" else "user_input"
+        if steps and steps[-1]["type"] == kind:
+            steps[-1]["content"].extend(parts)
+        else:
+            steps.append({"type": kind, "content": parts})
+    return steps
+
+
+def _generation(model, config, params):
+    effort = params.get("reasoning_effort") or config.get("reasoning_effort") or "medium"
+    disabled = config.get("disable_thinking") or params.get("disable_thinking")
+    summary = params.get("reasoning_summary") or config.get("reasoning_summary")
+    if not summary:
+        summary = "none" if config.get("thinking_enabled") is False else "auto"
+    result = {"thinking_summaries": "none" if disabled or summary == "none" else "auto"}
+    if params.get("max_tokens"):
+        result["max_output_tokens"] = params["max_tokens"]
+    if model.startswith(("gemini-3", "gemini-4")):
+        if disabled:
+            effort = "low"
+        if effort == "minimal" and model.startswith("gemini-4"):
+            effort = "low"
+        if effort in ("max", "xhigh"):
+            effort = "xhigh" if model.startswith(("gemini-4-neon", "gemini-4-hydrogen")) else "high"
+        if model.startswith(("gemini-3.1-pro", "gemini-3-pro")) and effort == "minimal":
+            effort = "low"
+        result["thinking_level"] = effort
+    if not model.startswith("gemini-4"):
+        for k in ("temperature", "top_p"):
+            if params.get(k) is not None:
+                result[k] = params[k]
+    return result
+
+
+def _invalid_key(reason):
+    return any(marker in reason for marker in ("api key not valid", "api_key_invalid", "invalid api key"))
+
+
+def _error(status, detail, video=False):
+    # Never include request bodies, provider IDs or returned media in exceptions.
+    reason = str(detail).lower()
+    if status == 401 or _invalid_key(reason):
+        hint = "Check the Gemini API key in Settings › LLM."
+    elif any(word in reason for word in ("context length", "context window", "token limit",
+                                        "too many tokens", "input token count", "maximum number of tokens")):
+        hint = "Input exceeds the model context. Shorten the conversation or send fewer clips."
+    elif video and status in (403, 404):
+        hint = ("Gemini could not access the video request. Check that every YouTube link "
+                "is public and available. If plain text also fails, check model and project access.")
+    elif "model" in reason and ("not supported" in reason or "not found" in reason):
+        hint = "This model may not support Interactions. Check the Gemini model and endpoint in Settings › LLM."
+    elif status == 403:
+        hint = "Check the API key, model access and project billing."
+    elif status == 429:
+        hint = "Check project quota or rate limits."
+    elif status == 404:
+        hint = "Check the model, Interactions endpoint and continuation availability."
+    elif video or "youtube" in reason:
+        hint = "Video request failed. Check public access, video length and model support."
+    else:
+        hint = "Check the Interactions endpoint, model, tool declarations and generation settings."
+    code = status if isinstance(status, int) else "failed"
+    return GeminiError(f"Gemini Interactions ({code}): {hint}")
+
+
+def _events(response, streaming):
+    """Use one step consumer for both complete objects and SSE."""
+    if not streaming:
+        interaction = json.loads(response.read())
+        for index, step in enumerate(interaction.get("steps", [])):
+            yield {"event_type": "step.start", "index": index, "step": step}
+        yield {"event_type": "interaction.completed", "interaction": interaction}
+        return
+    for line in response.iter_lines():
+        if line.startswith("data:"):
+            data = line[5:].strip()
+            if data and data != "[DONE]":
+                yield json.loads(data)
+
+
+class GeminiProvider(BaseProvider):
+    supports_images = True
+    supports_youtube = True
+    native_tool_images = True
     OWNS_THINKING_SWITCH = True
-    REPLAYS_TOOL_EXTRA = True
 
-    @property
-    def supports_images(self) -> bool:
-        return True
-
-    def __init__(self, llm_config: Dict[str, Any], request_timeout: float = 240.0):
+    def __init__(self, llm_config, request_timeout=240.0):
         super().__init__(llm_config, request_timeout)
-        self._thinking_enabled = llm_config.get('thinking_enabled') is not False
-        self._reasoning_effort = llm_config.get('reasoning_effort', 'medium')
-        self._disable = bool(llm_config.get('disable_thinking'))
+        root = (self.base_url or _GOOGLE).rstrip("/")
+        if root == _GOOGLE + "/openai":
+            root = _GOOGLE
+        self.root = root.removesuffix("/interactions")
+        self._client = _shared_http_client(self.root)
+        self.end_turn()
 
-    # ── request ──────────────────────────────────────────────────────────
+    def end_turn(self):
+        self._previous = None
+        self._pending = {}
 
-    def _level(self, want: str) -> Optional[str]:
-        refused = _REFUSED_LEVELS.get(self.model, ())
-        return next((lvl for lvl in LEVELS[LEVELS.index(want):] if lvl not in refused), None)
+    def _headers(self):
+        return {**self.request_headers(), "x-goog-api-key": self.api_key or ""}
 
-    def _thinking(self, disable: bool):
-        """(google block or None, reasoning_effort or None) — never both."""
-        v = _version(self.model)
-        if not v or v < (2, 5):
-            return None, None
-        if disable:
-            if v < (3, 0) and 'pro' not in self.model.lower():
-                return None, 'none'                          # 2.5 Flash really stops
-            want, thoughts = 'minimal', False
-        elif self._thinking_enabled:
-            want, thoughts = _effort(self._reasoning_effort), True
+    def list_models(self):
+        response = self._client.get(self.root + "/models", headers=self._headers(),
+                                    timeout=self.health_check_timeout)
+        response.raise_for_status()
+        return [{"id": m["name"].removeprefix("models/"), "name": m.get("displayName") or m["name"]}
+                for m in response.json()["models"]]
+
+    def health_check(self):
+        try:
+            r = self._client.get(self.root + "/models", headers=self._headers(),
+                                 timeout=self.health_check_timeout)
+            if r.status_code in (401, 403) or (r.status_code == 400 and _invalid_key(r.text.lower())):
+                self.last_health_error = "Gemini authentication failed"
+                return False
+            if r.status_code == 400:
+                self.last_health_error = "Gemini HTTP 400"
+                return False
+            return True
+        except httpx.HTTPError:
+            self.last_health_error = "Gemini endpoint unreachable"
+            return False
+
+    def attach_videos(self, row, submitted, filtered):
+        if self.config.get("youtube_enabled") is not True or not submitted:
+            return
+        allowed = set(_video_ids(filtered))
+        videos = dict.fromkeys(v for v in _video_ids(submitted) if v in allowed)
+        limit = self.config.get("youtube_max_urls", 10)
+        if type(limit) is not int or not 1 <= limit <= 10:
+            raise ValueError("Gemini requires a YouTube limit from 1 to 10.")
+        if videos:
+            row["_gemini_videos"] = list(videos)[:limit]
+
+    def _results(self, messages):
+        found = {}
+        images = {}
+        for msg in reversed(messages):
+            if msg.get("role") == "assistant":
+                break
+            if msg.get("role") == "tool":
+                found[msg["tool_call_id"]] = _parts(msg.get("content"))
+            if msg.get("_inject") and not msg.get("_ghost"):
+                for block in msg.get("content") or []:
+                    if isinstance(block, dict) and block.get("type") == "image":
+                        images.setdefault(block.get("tool_call_id"), []).extend(_parts([block]))
+        results = []
+        for call_id, name in self._pending.items():
+            parts = found.get(call_id)
+            if parts is None:
+                raise GeminiError("Gemini continuation missing a tool result. No calls retried.")
+            parts.extend(images.get(call_id, ()))
+            results.append({"type": "function_result", "call_id": call_id, "name": name,
+                            "result": parts or [{"type": "text", "text": "(empty result)"}]})
+        return results
+
+    def _request(self, messages, tools, params, stream):
+        model = params.get("model") or self.model
+        body = {"model": model, "stream": stream, "store": True,
+                "generation_config": _generation(model, self.config, params)}
+        instructions = "\n\n".join(b["text"] for m in messages if m.get("role") == "system"
+                                    for b in _parts(m.get("content")) if b["type"] == "text")
+        if instructions:
+            body["system_instruction"] = instructions
+        if tools:
+            body["tools"] = [
+                {"type": "function", "name": f["name"], "description": f.get("description", ""),
+                 "parameters": f.get("parameters") or {"type": "object", "properties": {}}}
+                for t in tools if (f := t.get("function"))]
+        if self._previous:
+            body["previous_interaction_id"] = self._previous
+            body["input"] = self._results(messages)
         else:
-            return None, None                                # model default, thoughts unseen
-        if v < (3, 0):
-            cfg = {'thinking_budget': BUDGETS[want]}
-        else:
-            level = self._level(want)
-            cfg = {'thinking_level': level} if level else {}
-        if thoughts:
-            cfg['include_thoughts'] = True
-        return ({'thinking_config': cfg} if cfg else None), None
+            body["input"] = _history(messages)
+        return body
 
-    def _transform_params_for_model(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        params = dict(params or {})
-        disable = bool(params.pop('disable_thinking', False)) or self._disable
-        # Unsupported knobs out before the base lift (else top_k would ride
-        # extra_body into an endpoint that doesn't take it).
-        params = {k: v for k, v in params.items() if k not in _UNSUPPORTED}
-        result = super()._transform_params_for_model(params) or {}
-        google, effort = self._thinking(disable)
-        if google:
-            result.setdefault('extra_body', {})['extra_body'] = {'google': google}
-        if effort:
-            result['reasoning_effort'] = effort
-        return result
+    def _run(self, messages, tools, params, stream):
+        continuing = bool(self._previous)
+        try:
+            body = self._request(messages, tools, params or {}, stream)
+        finally:
+            # A failed continuation must never be replayed by a later request.
+            self.end_turn()
+        video = any(m.get("_gemini_videos") for m in messages)
+        try:
+            with self._client.stream("POST", self.root + "/interactions", headers=self._headers(),
+                                     json=body, timeout=self.request_timeout, follow_redirects=False) as r:
+                if not r.is_success:
+                    raise _error(r.status_code, r.read()[:4096], video)
+                yield from self._consume(_events(r, stream), video)
+        except (httpx.HTTPError, json.JSONDecodeError, GeminiError) as exc:
+            self.end_turn()
+            if continuing:
+                raise GeminiError("Gemini tool continuation failed. Completed actions were not retried. "
+                                  + (str(exc) if isinstance(exc, GeminiError) else "")) from None
+            if isinstance(exc, GeminiError):
+                raise
+            raise GeminiError("Gemini Interactions request failed. Check endpoint and connectivity.") from None
 
-    def _create(self, request_kwargs: Dict[str, Any]):
-        """A thinking level this model lacks: remember it, step up, retry."""
-        while True:
-            try:
-                return super()._create(request_kwargs)
-            except Exception as e:
-                m = _LEVEL_REFUSED_RE.search(f"{e} {getattr(e, 'body', '') or ''}")
-                cfg = _thinking_config(request_kwargs)
-                refused = m.group(1).lower() if m else None
-                if not refused or cfg.get('thinking_level') != refused:
-                    raise
-                _REFUSED_LEVELS.setdefault(self.model, set()).add(refused)
-                nxt = self._level(refused)
-                logger.warning(f"[GEMINI] {self.model} has no thinking level '{refused}' "
-                               f"— using '{nxt or 'model default'}' until restart")
-                if nxt:
-                    cfg['thinking_level'] = nxt
-                else:
-                    cfg.pop('thinking_level', None)
+    def _consume(self, events, video):
+        calls = {}
+        fragments = {}
+        texts, summaries = [], []
+        interaction_id = None
+        final = None
+        for event in events:
+            kind = event.get("event_type")
+            index = event.get("index")
+            interaction = event.get("interaction") or {}
+            interaction_id = interaction.get("id") or interaction_id
+            if kind == "interaction.completed":
+                final = interaction
+                break
+            if kind in ("error", "interaction.failed", "interaction.cancelled"):
+                raise _error("failed", event.get("error"), video)
+            if kind == "step.start":
+                step = event["step"]
+                if step["type"] == "function_call":
+                    calls[index] = step
+                elif step["type"] == "model_output":
+                    for part in step.get("content") or []:
+                        if part.get("type") == "text" and part.get("text"):
+                            texts.append(part["text"])
+                            yield {"type": "content", "text": part["text"]}
+                elif step["type"] == "thought":
+                    for part in step.get("summary") or []:
+                        if part.get("type") == "text" and part.get("text"):
+                            summaries.append(part["text"])
+                            yield {"type": "thinking", "text": part["text"]}
+            elif kind == "step.delta":
+                delta = event["delta"]
+                if delta["type"] == "arguments_delta":
+                    fragments[index] = fragments.get(index, "") + delta["arguments"]
+                elif delta["type"] == "text" and delta.get("text"):
+                    texts.append(delta["text"])
+                    yield {"type": "content", "text": delta["text"]}
+                elif delta["type"] == "thought_summary":
+                    text = (delta.get("content") or {}).get("text")
+                    if text:
+                        summaries.append(text)
+                        yield {"type": "thinking", "text": text}
 
-    def _sanitize_messages(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        clean = super()._sanitize_messages(messages)
-        v = _version(self.model)
-        if v and v >= (3, 0):
-            for msg in clean:
-                calls = msg.get('tool_calls')
-                if calls and not ((calls[0].get('extra_content') or {}).get('google') or {}).get('thought_signature'):
-                    # From another model (or before signatures were kept)
-                    calls[0]['extra_content'] = {'google': {'thought_signature': SKIP_SIGNATURE}}
-        return clean
+        if final is None:
+            raise GeminiError("Gemini closed the stream before completion.")
+        status = final.get("status")
+        if status not in ("completed", "requires_action", "incomplete"):
+            raise _error(status, final.get("error"), video)
+        if status == "requires_action" and not calls:
+            raise GeminiError("Gemini requested an unsupported action.")
+        if calls and (not interaction_id or status == "incomplete"):
+            raise GeminiError("Incomplete Gemini function call. No tools were executed.")
 
-    # ── response ─────────────────────────────────────────────────────────
+        tools_out = []
+        for index, step in calls.items():
+            args = fragments.get(index, step.get("arguments") or {})
+            args = args if isinstance(args, str) else json.dumps(args)
+            if not step.get("id") or not step.get("name") or not isinstance(json.loads(args), dict):
+                raise GeminiError("Invalid Gemini function call.")
+            tools_out.append(ToolCall(id=step["id"], name=step["name"], arguments=args))
+        if len({tc.id for tc in tools_out}) != len(tools_out):
+            raise GeminiError("Gemini returned duplicate tool IDs.")
+        for i, tc in enumerate(tools_out):
+            yield {"type": "tool_call", "index": i, "name": tc.name,
+                   "id": tc.id, "arguments": tc.arguments}
+
+        u = final.get("usage") or {}
+        # Google includes cache hits in input. Sapphire budgets them separately.
+        cached = u.get("total_cached_tokens") or 0
+        usage = {"prompt_tokens": max(0, (u.get("total_input_tokens") or 0) - cached),
+                 "completion_tokens": u.get("total_output_tokens", 0),
+                 "total_tokens": u.get("total_tokens", 0),
+                 "cache_read_tokens": cached}
+        if "total_thought_tokens" in u:
+            usage["reasoning_tokens"] = u["total_thought_tokens"]
+        if tools_out:
+            self._previous = interaction_id
+            self._pending = {tc.id: tc.name for tc in tools_out}
+        response = LLMResponse(content="".join(texts) or None, thinking="".join(summaries) or None,
+                               usage=usage if u else None, tool_calls=tools_out,
+                               finish_reason="tool_calls" if tools_out else
+                               "length" if status == "incomplete" else "stop")
+        yield {"type": "done", "response": response, "thinking": response.thinking}
 
     def chat_completion_stream(self, messages, tools=None, generation_params=None):
-        split = _Thoughts()
-        for event in super().chat_completion_stream(messages, tools=tools,
-                                                    generation_params=generation_params):
-            kind = event.get('type')
-            if kind == 'content':
-                for k, text in split.feed(event.get('text', '')):
-                    yield {'type': k, 'text': text}
-                continue
-            if kind == 'done':
-                for k, text in split.flush():
-                    yield {'type': k, 'text': text}
-                resp = event.get('response')
-                if resp is not None:
-                    resp.content = split.said or None
-                    _count_thinking(resp.usage)
-                if split.thought:
-                    event['thinking'] = split.thought
-            yield event
+        yield from self._run(messages, tools, generation_params, True)
 
-    def _parse_response(self, response):
-        resp = super()._parse_response(response)
-        split = _Thoughts()
-        split.feed(resp.content or '')
-        split.flush()
-        if split.thought:
-            resp.thinking = split.thought
-            if split.said.strip():
-                resp.content = _think.wrap(split.thought, split.said)
-            else:
-                resp.content, resp.content_is_reasoning = split.thought, True
-        _count_thinking(resp.usage)
-        return resp
+    def chat_completion(self, messages, tools=None, generation_params=None):
+        for event in self._run(messages, tools, generation_params, False):
+            if event["type"] == "done":
+                return event["response"]

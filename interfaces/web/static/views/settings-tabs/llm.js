@@ -108,6 +108,11 @@ export default {
                     }
 
                     let value = e.target.value;
+                    if (field === 'youtube_enabled') value = e.target.checked;
+                    if (field === 'youtube_max_urls') {
+                        if (!e.target.reportValidity()) return;
+                        value = e.target.valueAsNumber;
+                    }
                     if (field === 'timeout') value = parseFloat(value) || 5;
                     if (['use_as_fallback', 'thinking_enabled', 'cache_enabled', 'disable_thinking', 'disable_thinking_qwen'].includes(field)) value = e.target.checked;
                     const card = e.target.closest('.provider-card');
@@ -121,6 +126,7 @@ export default {
                         }
                     }
                     await updateProvider(key, { [field]: value });
+                    if (field === 'youtube_enabled') card.querySelector('#gemini-video-limit').disabled = !value;
                     ctx.commitMerge(_mapFor(ctx, key), key, { [field]: value });
                     if (field === 'display_name' && nameEl) nameEl.textContent = value;
                     showToast('Provider settings saved', 'success', 2000);

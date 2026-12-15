@@ -858,6 +858,13 @@ async def update_llm_provider(provider_key: str, request: Request, _=Depends(req
     from core.chat.llm_providers import provider_registry
     data = await request.json()
 
+    if provider_key == 'gemini':
+        limit = data.get('youtube_max_urls', 10)
+        if type(limit) is not int or not 1 <= limit <= 10:
+            raise HTTPException(400, "YouTube URL limit must be an integer from 1 to 10")
+        if type(data.get('youtube_enabled', False)) is not bool:
+            raise HTTPException(400, "YouTube extraction must be enabled or disabled")
+
     # Route API keys to credentials manager
     api_key = data.pop('api_key', None)
     if api_key is not None and api_key.strip():

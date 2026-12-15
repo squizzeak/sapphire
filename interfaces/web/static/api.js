@@ -730,6 +730,7 @@ export const streamChat = (text, onChunk, onComplete, onError, signal = null, pr
     // where the words were written: the server refuses a private chat's draft
     // sent into a public one (routes/chat.py)
     if (queueHooks?.draftChat) body.draft_chat = queueHooks.draftChat;
+    if (queueHooks?.mainComposer) body.main_composer = true;
     return _streamTurn(body, { onChunk, onComplete, onError, signal, onToolStart, onToolEnd, onStreamStarted, onIterationStart,
                                onQueued: queueHooks?.onQueued || null, onQueuedDropped: queueHooks?.onQueuedDropped || null,
                                onMerged: queueHooks?.onMerged || null, onTicket: queueHooks?.onTicket || null,

@@ -125,6 +125,9 @@ def _explain(e, provider_key):
     from core.chat.budget import ContextFull          # the budgeter's own refusal is already the words
     if isinstance(e, ContextFull):
         return out(raw, {**LLM_TAB, 'key': 'CONTEXT_LIMIT'})
+    from core.chat.llm_providers.gemini import GeminiError
+    if isinstance(e, GeminiError):
+        return out(raw)
 
     name, local, u = _who(e, provider_key)
     who = name or ('your local LLM server' if local else 'the LLM provider')

@@ -8,7 +8,7 @@ import config
 from .chat_tool_calling import strip_ui_markers, _extract_tool_images, filter_to_thinking_only, cap_tool_result_text, bad_args_result, cut_call
 from core.ui_markers import stage_cards, for_browser
 from core import think as _think
-from .llm_providers import LLMResponse, get_generation_params
+from .llm_providers import GeminiProvider, LLMResponse, get_generation_params
 from .llm_providers.base import LENGTH_FINISH
 from .llm_errors import explain_block, explain_finish, is_context_error
 from . import budget
@@ -85,13 +85,15 @@ def _stash_pasted(images):
 
 
 
-def usage_metadata(provider_key, model, response, content, thinking, start, end):
+def usage_metadata(provider_key, model, response, content, thinking, start, end, provider=None):
     """The metrics block an assistant row carries (the ui.js footer): the
     provider's usage when it sent one, else chars/4 estimates. ONE builder:
     the chat turn, the forced final and the game room's seat all stamp it."""
     usage = getattr(response, 'usage', None) if response else None
     thinking_tokens = len(thinking) // 4 if thinking else 0
     if usage:
+        if isinstance(provider, GeminiProvider):
+            thinking_tokens = usage.get("reasoning_tokens", thinking_tokens)
         content_tokens = usage.get("completion_tokens", 0)
         prompt_tokens = usage.get("prompt_tokens", 0)
         total_tokens = usage.get("total_tokens", 0)
@@ -525,6 +527,7 @@ class StreamingChat:
         _brain_token = None   # A1: declared before the try so the finally is always safe
         _own_token = None     # the open chat's own brain (R4-6b), the same way
         _reg_chat, _reg_pinned = None, False   # F1: what begin_streaming was told; the finally mirrors it
+        provider = None
         provider_key = None   # named in a failed turn's words (llm_errors)
 
         try:
@@ -1040,6 +1043,8 @@ class StreamingChat:
                 }
 
             provider_key, provider, model_override = self.main_chat._select_provider()
+            if isinstance(provider, GeminiProvider) and _live and not (continue_from or skip_user_message):
+                provider.attach_videos(_live, getattr(self, 'composer_text', ''), user_input)
 
             # Continue only where the provider really resumes a reply: elsewhere
             # refuse with words, history untouched (resolve.continues_in_place).
@@ -1325,7 +1330,7 @@ class StreamingChat:
                 # Build metadata if not provided by provider
                 if not metadata:
                     metadata = usage_metadata(provider_key, effective_model, final_response, current_content,
-                                              current_thinking, first_chunk_time or time.time(), time.time())
+                                              current_thinking, first_chunk_time or time.time(), time.time(), provider)
                 budget.learn(_fit, (metadata or {}).get("tokens"))
                 
                 # a tool-call row gets no "Press Continue" note: its bad-args result is the signal
@@ -1427,6 +1432,11 @@ class StreamingChat:
                     for tts_ev in tts_pump.wait_spoken():
                         yield tts_ev
 
+                    if isinstance(provider, GeminiProvider):
+                        for excess in tool_calls[len(tool_calls_to_execute):]:
+                            messages.append(provider.format_tool_result(
+                                excess['id'], excess['function']['name'],
+                                "Not executed: exceeded the parallel tool limit."))
                     for tool_call in tool_calls_to_execute:
                         if self.cancel_flag:
                             logger.info(f"[STOP] [STREAMING] Cancelled before tool execution")
@@ -1514,7 +1524,7 @@ class StreamingChat:
                                 break
                             result_str, tool_imgs = _extract_tool_images(function_result, self.main_chat.session_manager, provider, function_name)
                             if tool_imgs:
-                                iteration_tool_images.extend(tool_imgs)
+                                iteration_tool_images.extend(dict(img, tool_call_id=tool_call_id) for img in tool_imgs)
                                 logger.info(f"[TOOL] {function_name} returned {len(tool_imgs)} image(s)")
                             clean_result = strip_ui_markers(result_str)
                             clean_result += self.main_chat.function_manager.loop_warn_suffix(function_name, loop_counts)
@@ -1645,7 +1655,7 @@ class StreamingChat:
                     function_call_data = None
                     # No tools offered this turn = nothing to call: tool-shaped
                     # text (a caller reading one aloud) is just text.
-                    _offered = bool(_allowed_tool_names)
+                    _offered = bool(_allowed_tool_names) and not isinstance(provider, GeminiProvider)
                     # Check content first
                     if _offered and current_content:
                         function_call_data = self.tool_engine.extract_function_call_from_text(current_content)
@@ -1804,7 +1814,7 @@ class StreamingChat:
                     # these counts are the chars/4 estimate, and say so.
                     try:
                         metadata = usage_metadata(provider_key, effective_model, None, current_content,
-                                                  current_thinking, first_chunk_time or time.time(), time.time())
+                                                  current_thinking, first_chunk_time or time.time(), time.time(), provider)
                         metadata["stopped"] = True
                     except Exception as e:
                         logger.debug(f"[STREAMING] no footer for the stopped reply: {e}")
@@ -1918,7 +1928,7 @@ class StreamingChat:
 
                 if not final_metadata:
                     final_metadata = usage_metadata(provider_key, effective_model, forced_final_response,
-                                                    final_content, final_thinking, final_start_time, time.time())
+                                                    final_content, final_thinking, final_start_time, time.time(), provider)
                 
                 budget.learn(_fit, (final_metadata or {}).get("tokens"))
                 forced_finish = getattr(forced_final_response, 'finish_reason', None)
@@ -2056,6 +2066,8 @@ class StreamingChat:
             raise
         
         finally:
+            if isinstance(provider, GeminiProvider):
+                provider.end_turn()
             logger.info(f"[CLEANUP] [STREAMING FINALLY] Cleaning up, cancel_flag={self.cancel_flag}")
             # Drop any in-flight TTS synth — no events flow after this point.
             try:

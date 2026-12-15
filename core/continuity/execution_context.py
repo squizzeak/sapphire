@@ -15,7 +15,7 @@ from typing import Dict, Any, Optional, Tuple, List
 
 import config
 from core import acting
-from core.chat.llm_providers import get_generation_params
+from core.chat.llm_providers import GeminiProvider, get_generation_params
 
 logger = logging.getLogger(__name__)
 
@@ -496,6 +496,8 @@ class ExecutionContext:
                                    images)
         finally:
             current_task_persona.reset(_persona_token)
+            if isinstance(self.provider, GeminiProvider):
+                self.provider.end_turn()
 
     def _build_user_message(self, user_input, images):
         """Build the user message content the LLM sees this turn.
@@ -554,7 +556,7 @@ class ExecutionContext:
             if usage is not None and not isinstance(usage, dict):
                 return None                                   # a stub response: nothing real to count
             meta = usage_metadata(self.provider_key, model, response_msg, content or '',
-                                  getattr(response_msg, 'thinking', None), t0, t1)
+                                  getattr(response_msg, 'thinking', None), t0, t1, self.provider)
             _stamp_finish(meta, getattr(response_msg, 'finish_reason', None), content or '', self.provider_key,
                           response=response_msg)
             return meta
@@ -742,12 +744,18 @@ class ExecutionContext:
                 # lane's row shape): inline too, the UI drew it twice and history
                 # replayed it to the model every later turn (2026-11-30).
                 filtered = '' if _thinking else filter_to_thinking_only(response_msg.content or "")
-                tool_calls = response_msg.get_tool_calls_as_dicts()[:max_parallel]
+                requested = response_msg.get_tool_calls_as_dicts()
+                tool_calls = requested[:max_parallel]
                 messages.append(self._with_meta({
                     "role": "assistant", "content": filtered,
                     "tool_calls": tool_calls,
                     "thinking": _thinking,
                 }, response_msg, filtered, _t0, _t1))
+                if isinstance(self.provider, GeminiProvider):
+                    for excess in requested[max_parallel:]:
+                        messages.append(self.provider.format_tool_result(
+                            excess['id'], excess['function']['name'],
+                            "Not executed: exceeded the parallel tool limit."))
                 self.tool_log.extend(tc.get('function', {}).get('name', '?') for tc in tool_calls)
                 self._tell_tool(tc.get('function', {}).get('name', '?') for tc in tool_calls)
                 # Cap at source: a runaway agent can append thousands. The
@@ -792,7 +800,7 @@ class ExecutionContext:
             elif response_msg.content and _visible:
                 # No tools offered = nothing to call: tool-shaped text is just text.
                 fn_data = (self.tool_engine.extract_function_call_from_text(response_msg.content)
-                           if self._allowed_tool_names else None)
+                           if self._allowed_tool_names and not isinstance(self.provider, GeminiProvider) else None)
                 if fn_data:
                     self.tool_log.append(fn_data.get('name', '?'))
                     self._tell_tool([fn_data.get('name', '?')])

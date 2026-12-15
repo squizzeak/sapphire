@@ -108,6 +108,8 @@ def _inject_tool_images(messages, tool_images, provider=None):
             "data": data,
             "media_type": media_type,
         })
+        if img.get("tool_call_id") and getattr(provider, "native_tool_images", False):
+            content[-1]["tool_call_id"] = img["tool_call_id"]
     messages.append({"role": "user", "content": content, "_inject": True})   # the app's row, not a turn (core/chat/budget.py)
     logger.info(f"[TOOL] Injected {len(tool_images)} tool image(s) into conversation")
 

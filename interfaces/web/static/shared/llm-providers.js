@@ -241,7 +241,8 @@ export function renderProviderFields(key, config, meta) {
   // Responses API / OpenAI reasoning settings (for gpt-5.x models)
   if (meta.supports_reasoning || key === 'openai' || key === 'responses') {
     const reasoningEffort = config.reasoning_effort || 'medium';
-    const reasoningSummary = config.reasoning_summary || 'auto';
+    const gemini = key === 'gemini';
+    const reasoningSummary = config.reasoning_summary || (gemini && config.thinking_enabled === false ? 'none' : 'auto');
     
     fields.push(`
       <div class="field-row reasoning-settings-row">
@@ -250,21 +251,40 @@ export function renderProviderFields(key, config, meta) {
           <option value="low" ${reasoningEffort === 'low' ? 'selected' : ''}>Low (faster)</option>
           <option value="medium" ${reasoningEffort === 'medium' ? 'selected' : ''}>Medium (balanced)</option>
           <option value="high" ${reasoningEffort === 'high' ? 'selected' : ''}>High (deeper thinking)</option>
+          ${gemini ? `<option value="xhigh" ${reasoningEffort === 'xhigh' ? 'selected' : ''}>XHigh (Neon and Hydrogen)</option>` : ''}
         </select>
-        <small class="field-hint">Controls thinking depth for GPT-5.x / Responses API models</small>
+        <small class="field-hint">${gemini ? 'Controls thinking depth independently of the summary.' : 'Controls thinking depth for GPT-5.x / Responses API models'}</small>
       </div>
       <div class="field-row reasoning-summary-row">
         <label>Reasoning Summary</label>
         <select class="provider-field reasoning-summary" data-provider="${key}" data-field="reasoning_summary">
           <option value="auto" ${reasoningSummary === 'auto' ? 'selected' : ''}>Auto</option>
-          <option value="detailed" ${reasoningSummary === 'detailed' ? 'selected' : ''}>Detailed</option>
+          ${gemini ? '' : `<option value="detailed" ${reasoningSummary === 'detailed' ? 'selected' : ''}>Detailed</option>`}
           <option value="none" ${reasoningSummary === 'none' ? 'selected' : ''}>None</option>
         </select>
-        <small class="field-hint">Shows CoT summaries as think tags (GPT-5.x only)</small>
+        <small class="field-hint">${gemini ? 'Auto shows summaries when available. None hides them.' : 'Shows CoT summaries as think tags (GPT-5.x only)'}</small>
       </div>
     `);
   }
 
+  if (key === 'gemini') {
+    fields.push(`
+      <div class="field-row">
+        <label class="checkbox-inline">
+          <input type="checkbox" class="provider-field" data-provider="gemini" data-field="youtube_enabled"
+                 ${config.youtube_enabled ? 'checked' : ''}> Enable YouTube URL extraction
+        </label>
+        <small class="field-hint">Include public videos with sound from links in new chat messages.</small>
+      </div>
+      <div class="field-row">
+        <label for="gemini-video-limit">Number of URLs per turn to extract</label>
+        <input id="gemini-video-limit" class="provider-field" type="number" min="1" max="10" step="1" required
+               data-provider="gemini" data-field="youtube_max_urls" value="${attr(config.youtube_max_urls ?? 10)}"
+               ${config.youtube_enabled ? '' : 'disabled'}>
+      </div>
+      <small class="field-hint" style="grid-column:1/-1">Google stores Gemini interactions, including text-only requests, under its retention policy. Sapphire stops reusing each interaction chain when the turn ends. This does not delete it from Google.</small>
+    `);
+  }
   return fields.join('');
 }
 
