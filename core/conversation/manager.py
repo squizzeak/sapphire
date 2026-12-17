@@ -212,7 +212,7 @@ class ConversationManager:
             logger.info(f"[CONV] start_local -> {'ON' if ok else 'failed (wakeword intact)'}")
             return ok
 
-    def start_browser(self, send_fn, neon_chat=None):
+    def start_browser(self, send_fn, neon_chat=None, *, whole_phrases=False, manual_stop=False):
         """Enter true speech mode fed by a connected browser WS (v3 browser endpoint).
 
         `send_fn(dict)` must be thread-safe and never raise — the WS route bridges
@@ -239,6 +239,8 @@ class ConversationManager:
                 self.refused = "Select Gemini 4 Neon for this chat first."
                 return None
             driver.neon_chat = neon_chat
+            driver.neon_whole_phrases = whole_phrases
+            driver.neon_manual_stop = manual_stop
         gate = self._build_gate()
         from core.conversation.browser_source import BrowserConversationSource
         src = BrowserConversationSource(driver, gate, send_fn)

@@ -12,6 +12,7 @@
 import * as state from '../core/state.js';
 import * as eventBus from '../core/event-bus.js';
 import * as conversation from './conversation.js';
+import { primeVoicePlayer } from '../audio.js';
 import { showToast } from '../shared/toast.js';
 import { wordsOf } from '../shared/fetch.js';
 
@@ -68,8 +69,10 @@ export async function setConvo(mode) {
                 paintSegment();
                 return;
             }
+            // Safari needs play() inside this tap, before any await (even the mode switch).
+            const player = neon && !conversation.isWanted() ? primeVoicePlayer() : null;
             if (cur.source === 'local' && cur.enabled) await setLocal(false);
-            if (!(await conversation.start({ neon }))) { paintSegment(); return; }   // start() said why
+            if (!(await conversation.start({ neon, player }))) { paintSegment(); return; }
             // Browser truth arrives via the SSE; state is still stale here --
             // painting now flashed 'off' after the (slow) mic-permission
             // start (S2 #2b).

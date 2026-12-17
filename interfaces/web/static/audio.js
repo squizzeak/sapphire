@@ -7,6 +7,7 @@ import { splitParagraphs } from './shared/prose.js';
 import { responseError } from './shared/fetch.js';
 import { micAudio, micWhy } from './shared/mic-words.js';
 import { getViewedChat } from './core/bound-chat.js';
+import { showActionToast } from './shared/toast.js';
 
 let audioContext, mediaStream, sourceNode, processorNode;
 let audioChunks = [];
@@ -30,17 +31,23 @@ let volume = 1.0;
 let muted = false;
 
 // Volume control exports
+const _streamVolume = () => {
+    if (!_ttsStreamPlayer) return;
+    _ttsStreamPlayer.volume = muted ? 0 : volume;
+    if (_ttsStreamCurrent?.shared) _ttsStreamPlayer.muted = muted || volume === 0;
+};
+
 export const setVolume = (val) => {
     volume = Math.max(0, Math.min(1, val));
     if (player) player.volume = muted ? 0 : volume;
-    if (_ttsStreamPlayer) _ttsStreamPlayer.volume = muted ? 0 : volume;
+    _streamVolume();
     _gain();
 };
 
 export const setMuted = (val) => {
     muted = val;
     if (player) player.volume = muted ? 0 : volume;
-    if (_ttsStreamPlayer) _ttsStreamPlayer.volume = muted ? 0 : volume;
+    _streamVolume();
     _gain();
 };
 
@@ -498,6 +505,7 @@ const _b64ToBlob = (b64, contentType) => {
 
 const _disposeItem = (item) => {
     if (!item) return;
+    clearTimeout(item.retryTimer);
     // Defer URL revocation by 1s — Win Chrome's media stack can still hold
     // a reference to the blob URL briefly after the audio element fires
     // onended. Immediate revoke caused sporadic "Failed to load resource"
@@ -511,6 +519,14 @@ const _disposeItem = (item) => {
     if (item.audio) {
         item.audio.onended = null;
         item.audio.onerror = null;
+        if (item.shared) {
+            // A later reply may already be waiting to reuse this element.
+            item.audio.ontimeupdate = null;
+            item.audio.pause();
+            item.audio.removeAttribute('src');
+            item.audio = null;
+            return;
+        }
         // GATED ABORT: only stop the element if its play() has actually
         // resolved (audio truly playing). Why:
         //   - If play() resolved → audio is in the media stack and will keep
@@ -609,6 +625,19 @@ function _gain() {
 // audio session to "playback" could fight the mic in conversation mode.
 const _webkitSession = !!navigator.audioSession;
 
+// WebKit grants autoplay per element. Start a short silent WAV in the mic
+// tap, then keep the same player across all the Gemini session's replies.
+export function primeVoicePlayer() {
+    if (!_webkitSession) return null;
+    const el = new Audio();
+    const url = URL.createObjectURL(encodeWAV(new Float32Array(2400), 24000));
+    el.src = url;
+    el.play()?.catch(() => {});  // a denied start gets a real Play button below
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+    return el;
+}
+let _voicePlayer = null;
+
 const _playCtx = () => {
     if (_webAudioBroken || _webkitSession) return null;
     if (!_pctx) {
@@ -656,8 +685,12 @@ const _toElement = (item) => {
     item.useEl = true;
     try {
         item.url = URL.createObjectURL(item.blob);
-        item.audio = new Audio(item.url);
-        item.audio.preload = 'auto';
+        // Queued clips must not overwrite the one currently playing.
+        if (_voicePlayer) item.shared = _voicePlayer;
+        else {
+            item.audio = new Audio(item.url);
+            item.audio.preload = 'auto';
+        }
         // No explicit .load(): Chromium (incl. Brave) can read it as a load
         // restart and reject the later play() with AbortError. 2026-05-26.
         if (_ttsStats && !item.counted) _ttsStats.decoded++;
@@ -683,6 +716,7 @@ const _release = (item) => {
 
 const _finish = () => {
     _ttsStreamMaybeWarnSilent();
+    _voicePlayer = null;
     _ttsStreamActive = false;
     _ttsStreamCleanupCurrent();
     isStreaming = false;
@@ -803,9 +837,13 @@ const _elDone = (gen) => {
 
 const _elPlay = (item, gen) => {
     _ttsStreamCurrent = item;
+    if (item.shared) {
+        item.audio = item.shared;
+        item.audio.src = item.url;
+    }
     _ttsStreamPlayer = item.audio;
     _ttsStreamUrl = item.url;
-    _ttsStreamPlayer.volume = muted ? 0 : volume;
+    _streamVolume();
     // Real-progress detection: 'timeupdate' fires as currentTime advances
     // during actual playback. The FIRST advance past 0 is the only in-browser
     // proof that decode + output succeeded — drives accurate played/failed
@@ -814,11 +852,13 @@ const _elPlay = (item, gen) => {
     // but it catches codec failure, autoplay throttle, and abort.)
     const onProgress = () => {
         if (item.audio && item.audio.currentTime > 0) {
-            item.audio.removeEventListener('timeupdate', onProgress);
+            if (item.shared) item.audio.ontimeupdate = null;
+            else item.audio.removeEventListener('timeupdate', onProgress);
             _recordChunk(item, 'played');
         }
     };
-    _ttsStreamPlayer.addEventListener('timeupdate', onProgress);
+    if (item.shared) _ttsStreamPlayer.ontimeupdate = onProgress;
+    else _ttsStreamPlayer.addEventListener('timeupdate', onProgress);
     _ttsStreamPlayer.onended = () => {
         // currentTime>0 at end = the clip really advanced (covers very short
         // clips that may not have fired a timeupdate). Otherwise it ended
@@ -840,7 +880,8 @@ const _elPlay = (item, gen) => {
     // _ttsStreamAnyPlayed is set on real progress (onProgress/onended), not
     // here. The optional-chain guards the rare legacy undefined return.
     const el = _ttsStreamPlayer;
-    _ttsStreamPlayer.play()?.then(() => {
+    const play = () => el.play()?.then(() => {
+        if (item.shared && _ttsStreamCurrent !== item) return;
         if (gen !== _ttsStreamGen) {
             // Superseded while play() was pending: _disposeItem left this
             // element alone (aborting a pending play() rejects it), so it
@@ -874,16 +915,35 @@ const _elPlay = (item, gen) => {
             }
         }, stallMs);
     }).catch(err => {
+        if (gen !== _ttsStreamGen || _ttsStreamCurrent !== item) return;
         // Classify for the turn summary. autoplay/abort stay quiet (recoverable
         // / happen during legitimate stop) but are still recorded so the
         // black-box can report "every chunk aborted".
         let tag = 'play-reject';
         if (err?.message?.includes('autoplay') || err?.name === 'NotAllowedError') tag = 'autoplay-blocked';
         else if (err?.name === 'AbortError') tag = 'aborted';
+        if (item.shared && tag === 'autoplay-blocked' && !_ttsStats?.askedToPlay) {
+            // Hold this clip and the queue. The button calls play directly
+            // in a user gesture. Off, Stop and barge-in invalidate the retry.
+            _ttsStats.askedToPlay = true;
+            const retry = () => {
+                if (gen !== _ttsStreamGen || _ttsStreamCurrent !== item) return;
+                clearTimeout(item.retryTimer);
+                play();
+            };
+            showActionToast('Safari paused voice playback.', 'Play reply', retry, 'info', 15000);
+            item.retryTimer = setTimeout(() => {
+                if (gen !== _ttsStreamGen || _ttsStreamCurrent !== item) return;
+                _recordChunk(item, tag, err?.name);
+                _elDone(gen);
+            }, 15000);
+            return;
+        }
         _recordChunk(item, tag, (err?.name || '') + ' ' + (err?.message || '') +
                      (item.audio ? ' ' + _audioDiag(item.audio) : ''));
         _elDone(gen);
     });
+    play();
 };
 
 /** Called by api.js SSE handler on `tts_chunk` events. Decoding starts at
@@ -951,7 +1011,7 @@ export const enqueueTtsChunk = ({ audio_b64, content_type, index, seg, boundary,
 /** Called by api.js SSE handler on `tts_stream_start`.
  * Accepts the brain's payload so we can read stream_id and preempt any
  * still-playing stream from a previous turn. herring #5. */
-export const startTtsStream = (data = {}) => {
+export const startTtsStream = (data = {}, voicePlayer = null) => {
     const newId = data.stream_id || null;
     // One audio focus: a streaming turn silences a whole-blob player the
     // same way playText silences the queue. Before this a blob (the
@@ -966,6 +1026,7 @@ export const startTtsStream = (data = {}) => {
         _ttsStreamStop();
     }
     _currentStreamId = newId;
+    _voicePlayer = voicePlayer;
     _stoppedStreamId = null;   // fresh stream — clear any prior stop guard
     // Not preempted (no stream ids) but an element or its pause timer still
     // live: their callbacks carry the old gen and would never advance the
@@ -1005,6 +1066,7 @@ export const endTtsStream = (data = {}) => {
 };
 
 const _ttsStreamStop = () => {
+    _voicePlayer = null;
     _ttsStreamGen += 1;       // any in-flight setTimeout / callbacks become no-ops
     // Dispose preloaded audio elements in the queue too — they hold blob
     // URLs and decoded buffers that should be released immediately.

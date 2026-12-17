@@ -87,7 +87,9 @@ async def conversation_ws(websocket: WebSocket):
         except (ValueError, KeyError, asyncio.TimeoutError, WebSocketDisconnect):
             await websocket.close(code=4500)
             return
-        src = await asyncio.to_thread(mgr.start_browser, send_fn, chat)
+        src = await asyncio.to_thread(mgr.start_browser, send_fn, chat,
+                                      whole_phrases=hello.get("whole_phrases") is True,
+                                      manual_stop=hello.get("manual_stop") is True)
     elif src is None:
         src = await asyncio.to_thread(mgr.start_browser, send_fn)
     if src is None:

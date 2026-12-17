@@ -2,6 +2,7 @@
 import * as api from '../api.js';
 import * as ui from '../ui.js';
 import * as audio from '../audio.js';
+import { manualStopOnly } from '../features/conversation.js';
 import * as chat from '../chat.js';
 import * as Images from '../ui-images.js';
 import { attachDocument } from '../features/doc-bar.js';
@@ -699,6 +700,12 @@ export async function handleStop() {
         // turn is a server-side stream flagged via /api/cancel. Don't tear
         // down the live bubble here; the backend saves the partial and the
         // voice_turn_end event reconciles it with history + restores Send.
+        // The server may already have finished generating while Safari
+        // still has seconds of audio queued. Cut the player immediately.
+        if (manualStopOnly() && audio.isTtsPlaying()) {
+            audio.stop(true, true);
+            return;
+        }
         try {
             await api.cancelGeneration();
             console.log('Cancel request sent for voice turn');

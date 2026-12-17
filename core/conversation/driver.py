@@ -94,6 +94,8 @@ class ConversationDriver:
         # (core/voice_privacy). None until the first utterance of a session.
         self._neon_stream = None
         self.neon_chat = None  # opt-in browser session, bound to the chat where it began
+        self.neon_whole_phrases = False
+        self.neon_manual_stop = False
         self._heard_in = None
         self._session_over = False
         self._tts_split = (tts_split or "").strip().lower() or None   # per-surface pump split mode
@@ -455,7 +457,7 @@ class ConversationDriver:
                     stream.timeout_retry = 1
                     stream.on_timeout_retry = self._retry_cue
                 try:
-                    armed = False    # barge-in stays blocked until AUDIO actually flows
+                    audio_started = False
                     # Play speech here off on the local/browser sink: no audio
                     # will come this turn. The pulse covers the wait for her
                     # first token and stops there; nothing to barge into, so
@@ -467,7 +469,8 @@ class ConversationDriver:
                         self._neon_stream = stream
                         if self._session_over:
                             return
-                        stream.neon_turn = NeonTurn(pcm, self.sample_rate, self.neon_chat)
+                        stream.neon_turn = NeonTurn(pcm, self.sample_rate, self.neon_chat,
+                                                    whole_phrases=self.neon_whole_phrases)
                         stream.suppress_tts = muted_here
                     for event in stream.chat_stream(text):
                         et = event.get("type") if isinstance(event, dict) else None
@@ -475,10 +478,13 @@ class ConversationDriver:
                         # is streamed as <think>-wrapped content events with no audio, so
                         # arming on content let a caller's talk-pause-talk cadence cancel a
                         # reasoning model's turn during its silent thinking phase.
-                        if not armed and et == "tts_chunk":
+                        if not audio_started and et == "tts_chunk":
                             pulse_stop.set()          # her voice takes over from the pulse
-                            self.engine.arm_barge()   # she's speaking now — interruptible
-                            armed = True
+                            # Ignore frames already in transit when playback
+                            # starts on phones that use tap-to-stop.
+                            if not self.neon_manual_stop:
+                                self.engine.arm_barge()
+                            audio_started = True
                         if muted_here and et == "content" and not pulse_stop.is_set():
                             pulse_stop.set()          # she answered; the answer plays elsewhere
                         if et == "content":

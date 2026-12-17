@@ -49,8 +49,13 @@ let turnOpen = false;   // fallback stream tracking when chunks carry no stream_
 let idlePoll = null;
 let wanted = false;
 let neonChat = null;
+let voicePlayer = null;
 let ready = false;
 export const isNeon = () => !!neonChat;
+// Speaker bleed can trip voice detection on an iPhone. Keep the other
+// browser and Gemini routes interruptible by speech.
+const iphone = /iPhone/i.test(navigator.userAgent) || navigator.platform === 'iPhone';
+export const manualStopOnly = () => iphone && isNeon();
 
 const FLAG = 'sapphire-convo-browser';
 const _remember = (on) => {
@@ -78,6 +83,11 @@ export const stop = () => {
 };
 
 const _teardown = () => {
+    if (voicePlayer) {
+        voicePlayer.pause();
+        voicePlayer.removeAttribute('src');
+        voicePlayer = null;
+    }
     if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
     if (idlePoll) { clearInterval(idlePoll); idlePoll = null; }
     try { srcNode?.disconnect(); } catch {}
@@ -133,7 +143,8 @@ const _onMessage = (msg) => {
     switch (msg.type) {
         case 'ready':
             ready = true;
-            showToast('Gemini voice is listening in this chat.', 'info');
+            showToast(manualStopOnly() ? 'Gemini voice is listening. Tap Stop to interrupt a reply.'
+                                       : 'Gemini voice is listening in this chat.', 'info');
             break;
         case 'notice':
             showToast(msg.msg, 'warning');
@@ -144,7 +155,7 @@ const _onMessage = (msg) => {
                 lastStreamId = sid;
                 turnOpen = true;
                 if (idlePoll) { clearInterval(idlePoll); idlePoll = null; } // new turn cancels pending report
-                audio.startTtsStream({ stream_id: sid });
+                audio.startTtsStream({ stream_id: sid }, voicePlayer);
             }
             audio.enqueueTtsChunk(msg);
             break;
@@ -176,7 +187,7 @@ const _onMessage = (msg) => {
 
 // `auto` = a resume on page load, not a click: failures stay quiet (no alert),
 // and an AudioContext the browser holds suspended until a gesture wakes on one.
-export const start = async ({ auto = false, neon = false } = {}) => {
+export const start = async ({ auto = false, neon = false, player = null } = {}) => {
     const chat = neon ? getViewedChat() : null;
     if (neon && !chat) {
         showToast('Open a non-private chat to start Gemini voice.', 'warning');
@@ -212,6 +223,7 @@ export const start = async ({ auto = false, neon = false } = {}) => {
         return false;
     }
     neonChat = chat;
+    voicePlayer = neon ? player : null;
     ready = !neon;
     const rate = ctx.sampleRate;
     workletNode.port.onmessage = (e) => {
@@ -223,6 +235,9 @@ export const start = async ({ auto = false, neon = false } = {}) => {
             return;
         }
         const i16 = _toInt16(_downsample(e.data, rate, TARGET_RATE));
+        // Keep the detector fed with silence through the playback tail so
+        // speaker echo is neither an interruption nor the next message.
+        if (manualStopOnly() && (turnOpen || idlePoll)) i16.fill(0);
         try { ws.send(i16.buffer); } catch {}
     };
     wanted = true;
@@ -254,7 +269,11 @@ const _connect = () => {
 
     sock.onopen = () => {
         if (sock !== ws) return;
-        if (neonChat) sock.send(JSON.stringify({ chat: neonChat }));
+        // Safari's media element reloads on each WAV. Ask for one file per
+        // spoken phrase. Web Audio can schedule smaller segments gaplessly.
+        if (neonChat) sock.send(JSON.stringify({
+            chat: neonChat, whole_phrases: !!voicePlayer, manual_stop: manualStopOnly(),
+        }));
         if (ctx?.state === 'suspended') ctx.resume().catch(() => {});
         console.log(`[CONV-WS] connected (capture @${ctx?.sampleRate}Hz -> 16k)` +
                     (droppedAt ? ` after a ${Math.round((Date.now() - droppedAt) / 1000)}s drop` : ''));

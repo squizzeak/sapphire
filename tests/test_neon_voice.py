@@ -126,8 +126,10 @@ def test_speech_counts_multiple_requests_and_respects_emotion():
                                          "reported": 2, "input": 15, "output": 118}
 
 
-def test_speech_stream_has_only_directed_reply_and_decodable_chunks():
-    provider, turn = _provider(), _turn()
+@pytest.mark.parametrize("whole_phrases,expected_files", [(False, 2), (True, 1)])
+def test_speech_stream_has_only_directed_reply_and_decodable_chunks(whole_phrases, expected_files):
+    provider = _provider()
+    turn = NeonTurn(bytes(1024), 16000, "test", whole_phrases=whole_phrases)
     pcm = b"\x01\x02" * 6500
     def handler(request):
         assert str(request.url) == "https://example.invalid/v1beta/interactions"
@@ -149,13 +151,56 @@ def test_speech_stream_has_only_directed_reply_and_decodable_chunks():
         events = turn.direct(_response("<heard>private input</heard>[[gentle]] OK <sig", "h> now."))
         speech = "".join(e.get("speech_text", "") for e in events)
         out = bytearray()
-        for chunk in turn.generate_stream(speech, "ignored", 1.0):
+        chunks = list(turn.generate_stream(speech, "ignored", 1.0))
+        assert len(chunks) == expected_files
+        for chunk in chunks:
             with wave.open(io.BytesIO(chunk)) as w:
                 assert w.getparams()[:3] == (1, 2, 24000)
                 out.extend(w.readframes(w.getnframes()))
         assert out == pcm
         assert turn.audio_usage()["tts"]["calls"] == 1
         assert turn.audio_usage()["tts"]["reported"] == 0
+
+
+@patch("core.voice_privacy.voice_lands", return_value=("test", False))
+@pytest.mark.parametrize("manual_stop", [True, False])
+def test_voice_interruption_policy_during_browser_playback(lands, manual_stop):
+    system = MagicMock(conversation_mode_enabled=False)
+    sm = system.llm_chat.session_manager
+    sm.get_settings_for.return_value = {"llm_primary": "gemini", "llm_model": MODEL}
+    sm.get_active_chat_name.return_value = "test"
+    system.enter_conversation_mode_external.side_effect = lambda acquire, **kw: acquire()
+    sent = []
+    src = ConversationManager(system, gate=MagicMock()).start_browser(
+        sent.append, "test", whole_phrases=True, manual_stop=manual_stop)
+    try:
+        stream = MagicMock(cancel_flag=False)
+        stream.chat_stream.return_value = iter([
+            {"type": "tts_chunk", "audio_b64": "AA==", "stream_id": "s"},
+            {"type": "final"}])
+        system.llm_chat.begin_stream.return_value = stream, "sid", "test"
+        assert src.driver.engine.begin_response()
+        automatic_stops = []
+
+        def playback(timeout):
+            # The text is finished, but the first file is still playing.
+            for _ in range(10):
+                src.driver.push_frame(bytes(1024), True)
+            automatic_stops.extend(m for m in sent if m["type"] == "barge_stop")
+            if manual_stop:
+                src.stop()  # the Stop button can still cut the sink
+
+        with patch.object(src, "wait", side_effect=playback) as wait:
+            src.driver._run_turn(bytes(1600))
+            wait.assert_called_once()
+        assert any(m["type"] == "tts_chunk" for m in sent)
+        assert len(automatic_stops) == (0 if manual_stop else 1)
+        assert sum(m["type"] == "barge_stop" for m in sent) == 1
+        assert system.cancel_generation.called == (not manual_stop)
+        if manual_stop:
+            assert src.driver.engine.state == "idle"
+    finally:
+        src.close()
 
 
 @patch("core.voice_privacy.voice_lands", return_value=("test", False))
@@ -168,11 +213,12 @@ def test_browser_only_bypasses_transcription_by_explicit_choice(lands):
     mgr = ConversationManager(system, gate=MagicMock())
     assert mgr.start_browser(lambda _: None) is None
     assert mgr.start_browser(lambda _: None, "wrong") is None
-    src = mgr.start_browser(lambda _: None, "test")
+    src = mgr.start_browser(lambda _: None, "test", whole_phrases=True)
     try:
         stream = MagicMock(cancel_flag=False)
         seen = []
         def chat(text):
+            assert stream.neon_turn.whole_phrases
             seen.append((text, stream.neon_turn.chat))
             yield {"type": "final"}
         stream.chat_stream.side_effect = chat

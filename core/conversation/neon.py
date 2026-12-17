@@ -84,8 +84,9 @@ class NeonTurn:
     synth_workers = 1
     retry_synthesis = False
 
-    def __init__(self, pcm, rate, chat):
+    def __init__(self, pcm, rate, chat, *, whole_phrases=False):
         self.chat = chat
+        self.whole_phrases = whole_phrases
         self.audio = {"type": "audio", "mime_type": "audio/wav",
                       "data": base64.b64encode(wav_bytes(pcm, rate)).decode("ascii")}
         self.transcript = None
@@ -229,7 +230,9 @@ class NeonTurn:
                                 or part.get("channels", 1) != 1):
                             raise GeminiError("Unexpected Gemini speech format.")
                         pcm.extend(base64.b64decode(part["data"], validate=True))
-                        if len(pcm) >= 12000 and not len(pcm) % 2:  # ~250 ms, avoid a player per tiny SSE delta
+                        # Only Web Audio can join short WAVs without a gap.
+                        # An element player gets a single WAV at interaction.completed.
+                        if not self.whole_phrases and len(pcm) >= 12000 and not len(pcm) % 2:
                             yield wav_bytes(pcm, 24000)
                             pcm.clear()
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
