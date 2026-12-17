@@ -1128,6 +1128,11 @@ class ContinuityExecutor:
                 from core.chat import stream_brain
                 from core.chat.history import ConversationHistory
                 _cc = session_manager.read_chat_settings(target_chat)
+                from core.continuity.scheduler import task_type
+                shared_heartbeat = (hold_stream is not None and task_type(task) == 'heartbeat'
+                                    and _cc == chat_settings and not _ev_images)
+                if shared_heartbeat:
+                    ctx.share_heartbeat(_cc, task.get("persona"))
                 # 'history' is REQUIRED, not decorative: _effective_chat()
                 # diverts on it, and every override consumer (settings
                 # writes, _save_current_chat, _in_tool_cycle) keys off that
@@ -1197,6 +1202,8 @@ class ContinuityExecutor:
                     appended = session_manager.append_messages_to_chat(
                         target_chat, canonical_messages,
                         **({"purge_mark": _mark} if _mark is not None else {}))
+                    if appended is True and shared_heartbeat:
+                        ctx.commit_heartbeat()
                     if appended is False:
                         # Deleted chat, sealed vault or stream-wait timeout —
                         # the tool effects already happened; the transcript

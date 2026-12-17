@@ -737,6 +737,7 @@ def test_another_persons_socket_is_turned_away_not_handed_the_session(two_people
 
     class Socket:
         def __init__(self):
+            self.query_params = {}
             self.sent, self.closed = [], None
 
         async def accept(self):

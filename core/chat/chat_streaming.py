@@ -1164,15 +1164,7 @@ class StreamingChat:
             def _fitted(tools):
                 tail = [_ghost] if _ghost else None
                 if gemini_turn and provider.continuing:
-                    # No local history fit or tokenizer calibration for a
-                    # remote prefix. Tool rounds need only this turn's rows.
-                    start = next((i for i, row in enumerate(messages) if row is _live), 0)
-                    current = [m for m in messages[:start] if m.get('role') == 'system']
-                    current.extend(messages[start:])
-                    gp = gen_params
-                    if gemini_turn.output_limit:
-                        gp = {**gp, 'max_tokens': gemini_turn.output_limit}
-                    return budget.Fit(budget.with_tail(current, tail), gp.get('max_tokens')), gp
+                    return gemini_turn.continuation_fit(messages, _live, tail, gen_params)
                 f = budget.fit(messages, tools, provider, provider_key, effective_model,
                                gen_params.get('max_tokens'), chat=chat_name, live=_live, expiry=_expiry,
                                label=_label if isinstance(_label, str) else None,

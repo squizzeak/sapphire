@@ -221,7 +221,11 @@ class GeminiProvider(BaseProvider):
         self._rebuild = rebuild if self._resume else None
 
     def finish_chat(self, turn, session):
-        turn.save(self._completed, session, self._used, resumed=self._resumed_chat)
+        self.pending_chat(turn)(lambda: session.get_messages_for_llm(context_limit=0))
+
+    def pending_chat(self, turn):
+        """Snapshot before end_turn. Only publish after the transcript write."""
+        return partial(turn.save, self._completed, used=self._used, resumed=self._resumed_chat)
 
     @property
     def continuing(self):

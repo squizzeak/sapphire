@@ -1,7 +1,7 @@
 # core/continuity/execution_context.py — Isolated execution environment
 #
 # Each task (heartbeat, daemon, foreground) gets its own ExecutionContext.
-# Zero shared mutable state — no singleton mutations, no bleed between tasks.
+# Named personal heartbeats may check out the chat continuation under its exclusive hold.
 #
 # The FunctionManager is treated as a READ-ONLY registry.
 # Prompt, tools, scopes, provider are all resolved at construction time.
@@ -165,6 +165,8 @@ class ExecutionContext:
         # image lands in the chat DB keyed to the run's own chat. NEVER used
         # for transcript writes (see execute_tool_calls docstring). 2026-08-17.
         self.session_manager = session_manager
+        self._heartbeat_chat = None
+        self._pending_chat = None
 
         # Resolve everything upfront — all read-only operations.
         # Provider BEFORE scopes: _build_scopes stamps tool provenance
@@ -460,6 +462,20 @@ class ExecutionContext:
 
     # ── Execution ──
 
+    def share_heartbeat(self, settings, persona):
+        """Called only for an exclusively held heartbeat on a named chat."""
+        from core.chat.llm_providers.gemini_session import can_share_heartbeat
+        if (isinstance(self.provider, GeminiProvider) and not self._prompt_privacy_required
+                and can_share_heartbeat(settings, self.task_settings, persona)):
+            self._heartbeat_chat = dict(settings)
+
+    def commit_heartbeat(self):
+        """The stream override has ended. Read the persisted target by name."""
+        pending, self._pending_chat = self._pending_chat, None
+        if pending and not self.degraded_reason and not self._is_cancelled():
+            target = self.task_settings['chat_target']
+            pending(lambda: self.session_manager.read_chat_messages(target, context_limit=0))
+
     def run(self, user_input: str, history_messages: List[Dict] = None,
             images: List[Dict] = None) -> str:
         """Run LLM + tool loop in complete isolation. Returns response text.
@@ -491,6 +507,7 @@ class ExecutionContext:
         # tools invoked during the loop (spawn_agent, etc.) can inherit the
         # CORRECT parent. Reset on exit so nothing leaks back to the shared
         # main-chat path. Scout #7 — 2026-04-20.
+        self._pending_chat = None
         _persona_token = current_task_persona.set(self.task_settings.get("prompt"))
         try:
             return self._run_inner(user_input, history_messages,
@@ -688,6 +705,26 @@ class ExecutionContext:
         # and the context bar. A `task:` key of its own hid both (2026-11-01).
         _mark = (self.task_settings.get('chat_target')
                  if history_messages is not None and self.task_settings.get('chat_target') else None)
+        tail = [ghost] if ghost else None
+        turn = None
+        if _mark and getattr(self, '_heartbeat_chat', None) and not images:
+            from core.chat.llm_providers.gemini_session import ChatTurn
+            turn = ChatTurn(_mark, self.provider, _model, self._heartbeat_chat, self.tools,
+                            "heartbeat", heartbeat=True, max_tokens=self.gen_params.get('max_tokens'))
+
+            if turn.enabled:
+                context_limit = turn.fresh_limit
+
+        def fit_local():
+            fitted = budget.fit(messages, self.tools, self.provider, self.provider_key, _model,
+                                self.gen_params.get('max_tokens'), chat=_mark, live=user_msg,
+                                expiry=_expiry, label='a task', tail=tail,
+                                limit=context_limit,
+                                fresh=bool(turn and turn.enabled))
+            params = (self.gen_params if fitted.max_tokens == self.gen_params.get('max_tokens')
+                      else {**self.gen_params, 'max_tokens': fitted.max_tokens})
+            return fitted, params
+
         final_content = None
         llm_retries = 0  # one rescue decode per run — shared by both garbage shapes below
         cut_streak = 0   # tool-call rounds cut at max_tokens, in a row
@@ -698,28 +735,22 @@ class ExecutionContext:
             if self._is_cancelled():
                 logger.info(f"[ExecCtx] cancelled before round {i+1}")
                 break
-            # The one budgeter (core/chat/budget.py), as the chat lane uses it:
-            # the real window (a local server's loaded context wins over a
-            # bigger limit), room for the reply, expired tool results as one
-            # line, the oldest turns out of view - on a copy; `messages` keeps
-            # everything and this turn (user_msg on) is never cut. It replaces
-            # this lane's own 90%/80% trim, which counted no reply room, no
-            # tool_call arguments and every picture as 1500 tokens.
             try:
-                fitted = budget.fit(messages, self.tools, self.provider, self.provider_key, _model,
-                                    self.gen_params.get('max_tokens'), chat=_mark, live=user_msg,
-                                    expiry=_expiry, limit=context_limit, label='a task',
-                                    tail=[ghost] if ghost else None)
+                if turn and i == 0:
+                    self.provider.begin_chat(turn, budget.with_tail(messages, tail), user_msg,
+                                             messages, rebuild=fit_local)
+                if turn and self.provider.continuing:
+                    fitted, gen_params = turn.continuation_fit(messages, user_msg, tail, self.gen_params)
+                else:
+                    fitted, gen_params = fit_local()
+                _t0 = time.time()
+                response_msg = self.tool_engine.call_llm_with_metrics(
+                    self.provider, fitted.messages, gen_params, tools=self.tools
+                )
             except budget.ContextFull as e:
                 overflow_reason = f"(Context overflow - {e})"
                 logger.error(f"[ExecCtx] {overflow_reason}")
                 break
-            gen_params = (self.gen_params if fitted.max_tokens == self.gen_params.get('max_tokens')
-                          else {**self.gen_params, 'max_tokens': fitted.max_tokens})
-            _t0 = time.time()
-            response_msg = self.tool_engine.call_llm_with_metrics(
-                self.provider, fitted.messages, gen_params, tools=self.tools
-            )
             _t1 = time.time()
             budget.learn_usage(fitted, getattr(response_msg, 'usage', None))
 
@@ -1028,5 +1059,7 @@ class ExecutionContext:
         new = [_scrub_inline_images(m) for m in messages[cur_idx:] if not m.get("_inject")]
         has_assistant = any(m.get("role") == "assistant" for m in new)
         self.new_messages = new if has_assistant else []
+        if turn and turn.enabled and final_content and not self.degraded_reason and not self.cancelled:
+            self._pending_chat = self.provider.pending_chat(turn)
 
         return final_content or ""

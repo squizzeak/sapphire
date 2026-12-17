@@ -531,3 +531,124 @@ def test_filtered_link_or_retrieved_document_never_revived():
     body = p._request(messages, None, {}, False)
     assert "previous_interaction_id" not in body and CANONICAL not in json.dumps(body)
     assert not turn.enabled
+
+
+HEARTBEAT_TOOLS = [{"type": "function", "function": {"name": "clock", "parameters": {"type": "object"}}}]
+CHAT_SETTINGS = {"prompt": "test", "persona": "one", "toolset": "web", "memory_scope": "one"}
+
+
+def heartbeat(monkeypatch, rows, *responses, share=True, overrides=None):
+    """Run the real blocking loop. Keep the named chat separate from the active chat."""
+    from core.continuity.execution_context import ExecutionContext
+    from unittest.mock import MagicMock
+    p = provider()
+    bodies = wire(p, *responses)
+    manager = MagicMock()
+
+    def read(target, context_limit):
+        assert target == "chat" and context_limit == 0
+        return list(rows)
+    manager.read_chat_messages.side_effect = read
+    engine = MagicMock()
+    engine.call_llm_with_metrics.side_effect = lambda provider, messages, params, tools: provider.chat_completion(
+        messages, tools, params)
+    engine.extract_function_call_from_text.return_value = None
+
+    def execute(calls, messages, _, provider, **kwargs):
+        assert kwargs["allowed_tools"] == {"clock"}
+        assert calls[0]["function"]["name"] == "clock"
+        messages.append(provider.format_tool_result(calls[0]["id"], "clock", "12:34"))
+        return 1, []
+
+    engine.execute_tool_calls.side_effect = execute
+    monkeypatch.setattr(ExecutionContext, "_build_prompt", lambda self: "heartbeat instructions")
+    monkeypatch.setattr(ExecutionContext, "_resolve_tools", lambda self: HEARTBEAT_TOOLS)
+    monkeypatch.setattr(ExecutionContext, "_resolve_provider", lambda self: ("gemini", p, ""))
+    monkeypatch.setattr(ExecutionContext, "_build_scopes", lambda self: {})
+    monkeypatch.setattr(ExecutionContext, "_build_gen_params", lambda self: {"max_tokens": 200})
+    monkeypatch.setattr(ExecutionContext, "_ghost_row", lambda self, text: None)
+    task = dict(prompt="test", chat_target="chat", memory_scope="one", toolset="tick")
+    task.update(overrides or {})
+    ctx = ExecutionContext(MagicMock(), engine, task, session_manager=manager)
+    ctx._prompt_privacy_required = False
+    if share:
+        ctx.share_heartbeat(CHAT_SETTINGS, "one")
+    ctx.run("tick", history_messages=list(rows))
+    return ctx, bodies
+
+
+def test_heartbeat_native_tools_and_back_to_chat(monkeypatch):
+    _, rows = send(settings=CHAT_SETTINGS)
+    clock = {"type": "function_call", "id": "c", "name": "clock", "arguments": {}}
+    ctx, bodies = heartbeat(monkeypatch, rows, reply("needs-tool", clock), reply("after-tool"))
+    assert not sessions._saved  # awaiting durable append
+    assert bodies[0]["previous_interaction_id"] == "turn-0"
+    assert bodies[0]["input"] == [{"type": "user_input", "content": [{"type": "text", "text": "tick"}]}]
+    assert bodies[0]["system_instruction"] == "heartbeat instructions"
+    assert [t["name"] for t in bodies[0]["tools"]] == ["clock"]
+    assert bodies[1]["previous_interaction_id"] == "needs-tool"
+    assert [t["call_id"] for t in bodies[1]["input"]] == ["c"]
+    rows.extend(ctx.new_messages)
+    ctx.commit_heartbeat()
+    ctx.session_manager.get_messages_for_llm.assert_not_called()
+    assert budget.meter("chat", 0)["tool_delta"] == {"added": 1, "removed": 1}
+    ctx, bodies = heartbeat(monkeypatch, rows, reply("second-tick"))
+    assert bodies[0]["previous_interaction_id"] == "after-tool"
+    assert len(bodies[0]["input"]) == 1
+    rows.extend(ctx.new_messages)
+    ctx.commit_heartbeat()
+    assert not budget.meter("chat", 0)["tool_delta"]
+    body, _ = send(rows, settings=CHAT_SETTINGS)
+    assert body["previous_interaction_id"] == "second-tick"
+    assert [t["name"] for t in body["tools"]] == [WATCH]
+    assert len(body["input"]) == 1 and "12:34" not in json.dumps(body)
+
+
+@pytest.mark.parametrize("reason", ["expired", "rollover", "first"])
+def test_heartbeat_rebuilds_once_then_chat_continues(monkeypatch, reason):
+    rows = []
+    responses = [reply("fresh")]
+    if reason != "first":
+        _, rows = send(settings=CHAT_SETTINGS)
+    if reason == "expired":
+        responses.insert(0, httpx.Response(404, text="Previous interaction not found"))
+    if reason == "rollover":
+        next(iter(sessions._saved.values())).used = 262139
+    ctx, bodies = heartbeat(monkeypatch, rows, *responses)
+    assert len(bodies) == len(responses)
+    assert "previous_interaction_id" not in bodies[-1]
+    assert len(bodies[-1]["input"]) == len(rows) + 1
+    rows.extend(ctx.new_messages)
+    ctx.commit_heartbeat()
+    assert not budget.meter("chat", 0)["stored"]
+    assert send(rows, settings=CHAT_SETTINGS)[0]["previous_interaction_id"] == "fresh"
+
+
+@pytest.mark.parametrize("mode", ["cancelled", "degraded", "missing-append", "edited", "chat-tools-changed"])
+def test_heartbeat_does_not_publish_invalid_successors(monkeypatch, mode):
+    _, rows = send(settings=CHAT_SETTINGS)
+    ctx, _ = heartbeat(monkeypatch, rows, reply("tick"))
+    if mode != "missing-append":
+        rows.extend(ctx.new_messages)
+    ctx.cancelled = mode == "cancelled"
+    if mode == "degraded":
+        ctx.degraded_reason = "incomplete"
+    if mode == "edited":
+        rows[0] = user("edited")
+    ctx.commit_heartbeat()
+    opts = {"tools": []} if mode == "chat-tools-changed" else {}
+    assert "previous_interaction_id" not in send(rows, settings=CHAT_SETTINGS, **opts)[0]
+
+
+@pytest.mark.parametrize("overrides", [None, {"prompt": "different"}, {"context_limit": 4096},
+                                       {"privacy_required": True}, {"memory_scope": "elsewhere"}])
+def test_other_tasks_cannot_borrow_chat_id(monkeypatch, overrides):
+    from core.chat import function_manager
+    monkeypatch.setattr(function_manager, "scope_setting_keys", lambda: ["memory_scope"])
+    _, rows = send(settings=CHAT_SETTINGS)
+    ctx, bodies = heartbeat(monkeypatch, rows, reply("separate"), share=overrides is not None,
+                            overrides=overrides)
+    assert "previous_interaction_id" not in bodies[0]
+    rows.extend(ctx.new_messages)
+    ctx.commit_heartbeat()
+    assert next(iter(sessions._saved.values())).interaction == "turn-0"

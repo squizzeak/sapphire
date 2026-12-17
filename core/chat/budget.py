@@ -612,12 +612,12 @@ def _trace(chat, label, window, warm, held, n, msgs, sys_end, stubbed):
     return shape
 
 
-def record_stored(chat, used, rollover, *, estimated=False):
+def record_stored(chat, used, rollover, *, estimated=False, tool_delta=None):
     """Show provider usage while keeping the last local fit's breakdown."""
     with _lock:
         key = _k(chat)
         last = _last.get(key, {'server': None, 'stubbed': 0, 'out_of_view': 0})
-        _last[key] = dict(last, used=used, rollover=rollover, estimated=estimated)
+        _last[key] = dict(last, used=used, rollover=rollover, estimated=estimated, tool_delta=tool_delta)
 
 
 def meter(chat, fallback_used: int) -> dict:
@@ -634,7 +634,8 @@ def meter(chat, fallback_used: int) -> dict:
     return {'used': used, 'limit': limit, 'percent': pct, 'notch': notch, 'server': server,
             'out_of_view': last['out_of_view'] if last else 0, 'stubbed': last['stubbed'] if last else 0,
             'measured': bool(last), 'stored': bool(rollover),
-            'estimated': not rollover or last['estimated']}
+            'estimated': not rollover or last['estimated'],
+            'tool_delta': last.get('tool_delta') if rollover else None}
 
 
 def _parts(msgs, tools, family) -> dict:

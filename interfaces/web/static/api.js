@@ -30,6 +30,10 @@ export function contextSummary(context) {
     return `${source} context · ${used}${limit} tokens${percent}`;
 }
 
+export function toolDeltaSummary({ added, removed }) {
+    return `Tools since the previous interaction · ${added} added, ${removed} removed`;
+}
+
 const updateContextBar = (context, chat) => {
     const viewed = getViewedChat();
     if (!context || (chat && viewed && chat !== viewed)) return;
@@ -41,6 +45,7 @@ const updateContextBar = (context, chat) => {
         ? 'Gemini continuation against the rollover threshold'
         : context.measured ? 'Estimated local prompt against the context budget' : 'Estimated from local chat history'];
     if (context.estimated) parts.push('≈ indicates an estimate');
+    if (context.tool_delta) parts.push(toolDeltaSummary(context.tool_delta));
     if (context.server) parts.push(`The model holds ${context.server.toLocaleString()} tokens`);
     if (context.out_of_view) parts.push(`${context.out_of_view} oldest turn${context.out_of_view === 1 ? '' : 's'} out of view`);
     if (context.stubbed) parts.push(`${context.stubbed} old tool result${context.stubbed === 1 ? '' : 's'} shortened`);

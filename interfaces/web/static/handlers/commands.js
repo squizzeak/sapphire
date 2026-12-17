@@ -28,6 +28,7 @@ function contextDialog({ chat, meter, parts, image_count, tools, thinking_stored
     const notes = [
         meter.stored ? 'The total shows Gemini usage against the rollover threshold. The breakdown estimates the last local rebuild. New turns use the stored interaction until the next input and reply reserve reach the threshold.' :
         meter.measured ? 'From her last send.' : 'Not measured since the app started or this history last changed, so this is the stored chat, without the prompt, tool definitions or images. Send a message to measure it.',
+        meter.tool_delta ? `${api.toolDeltaSummary(meter.tool_delta)}. Gemini receives the full current list.` : '',
         meter.out_of_view ? `${meter.out_of_view} oldest turn(s) are out of her view.` : '',
         meter.stubbed ? `${meter.stubbed} old tool result(s) were cut to one line.` : '',
         meter.stored ? '' : `Thinking stored in this chat: ${thinking_stored.toLocaleString()} tokens. Only what is listed above gets sent.`,
