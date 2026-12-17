@@ -298,7 +298,8 @@ class StreamingTTSPump:
                  chat_settings: Optional[dict] = None,
                  force: bool = False,
                  plays_here: bool = True,
-                 device: str = ''):
+                 device: str = '',
+                 provider_override=None):
         self.system = system
         self.tts = getattr(system, "tts", None)
         # plays_here=True: this pump's chunks play on this computer or in its
@@ -319,7 +320,8 @@ class StreamingTTSPump:
         # of the effective chat (broadsword H3), and the words are spoken in
         # that chat's voice (_producing). None = the chat of the turn.
         self._chat_settings = chat_settings
-        self.provider = getattr(self.tts, "_provider", None) if self.tts else None
+        self.provider = provider_override if provider_override is not None else getattr(self.tts, "_provider", None)
+        self._cloud_override = provider_override is not None
         # Explicit per-pump voice (e.g. /api/tts/stream `voice` param). Beats
         # the producing chat's voice and the house voice. None = unchanged
         # legacy chain — chat streaming never passes this.
@@ -477,6 +479,8 @@ class StreamingTTSPump:
             self._hook_private = is_private(self._chat_settings)
             _note_privacy(self._stream_id, self._hook_private)
             _gate = tts_gate_reason(self._chat_settings)
+            if self._cloud_override and self._hook_private is not False:
+                _gate = "Cloud speech requires a verified non-private chat."
             if _gate:
                 logger.info(f"[TTS-STREAM] {_gate} — streaming TTS skipped")
                 self._skip_turn = True
@@ -719,6 +723,8 @@ class StreamingTTSPump:
                 "type": "notice",
                 "severity": "warning",
                 "message": (
+                    "Cloud speech could not render the full reply. The text is still in chat."
+                    if self._cloud_override else
                     # a timeout is the engine falling behind, never the words: the old
                     # wording sent a slow GPU hunting for odd characters (2026-11-04)
                     f"{n} TTS {chunk_word} couldn't be voiced — the voice engine fell behind "
@@ -999,6 +1005,8 @@ class StreamingTTSPump:
             # Transient failure ≠ bad voice: retry the stream's OWN voice once
             # before degrading, so a hiccup doesn't swap the speaker for one
             # chunk mid-reply (2026-08-08 — "retries being weird").
+            if not n_segments and not getattr(self.provider, "retry_synthesis", True):
+                return  # a failed cloud request may already have been billed
             if n_segments == 0 and not self._abandoned.is_set():
                 try:
                     _run(voice)

@@ -1,7 +1,7 @@
 """Conversation-mode turn driver (v3 Rollout 2b — STREAMING).
 
 Bridges the pure-logic ConversationEngine to Sapphire's streaming pipeline:
-  on_turn(pcm)   -> STT (whisper) -> drive chat_stream():
+  on_turn(pcm)   -> STT or direct Gemini microphone input -> drive chat_stream():
                       content   -> event bus (VOICE_TURN_CHUNK)  [web UI streams in]
                       tts_chunk -> PumpkinChunker                [local audio streams out]
                     -> wait for audio to finish -> engine.turn_finished()
@@ -92,6 +92,8 @@ class ConversationDriver:
         # where voice lands (the vault locked, a restart, an eviction), the
         # session is over until the person turns it on again
         # (core/voice_privacy). None until the first utterance of a session.
+        self._neon_stream = None
+        self.neon_chat = None  # opt-in browser session, bound to the chat where it began
         self._heard_in = None
         self._session_over = False
         self._tts_split = (tts_split or "").strip().lower() or None   # per-surface pump split mode
@@ -233,6 +235,54 @@ class ConversationDriver:
                 token_perms.as_caller(getattr(self, 'key', None) or token_perms.caller_id()):
             return self._run_turn_as_owner(pcm)
 
+    def _transcript(self, pcm, _lands):
+        # stt_audio: plugins read the voice while Whisper reads the words.
+        # Skipped when Discord's per-speaker bridge already holds the text
+        # (pcm is a second of placeholder silence then). A call carries
+        # someone else's voice: its own lane, so plugins can tell.
+        utterance = None
+        if not getattr(self, '_discord_pending_text', None):
+            from core.stt.utterance import heard
+            utterance = heard(pcm, rate=self.sample_rate, chat=_lands,
+                              lane='call' if self._chat_name else 'conversation')
+        text = self._transcribe_fn(pcm)
+        if not (text and text.strip()):
+            logger.info("[CONV] turn: no usable speech, skipping")
+            return
+        # post_stt hook — same contract as the wakeword and /api/stt
+        # lanes (H8 class): plugins can correct/translate/normalize the
+        # transcription. Conversation mode was the only STT lane that
+        # bypassed it. Fires before start-word matching so a correction
+        # can rescue a mis-heard start word.
+        from core.hooks import hook_runner, HookEvent
+        if hook_runner.has_handlers("post_stt"):
+            import config as _config
+            # `lane` as on stt_audio: 'call' = a bound session (a phone
+            # call, a voice channel), one per chat - a plugin can tell its
+            # own caller's words from a desk mic's in the same chat.
+            stt_event = HookEvent(input=text, config=_config,
+                                  metadata={"system": self.system, "utterance": utterance,
+                                            "lane": 'call' if self._chat_name else 'conversation'})
+            if self._chat_name or _lands:
+                # A call's own chat, or where the desk's voice lands (a
+                # room on the screen): never whatever the pointer is on.
+                # Privacy is resolved for the chat this turn runs in.
+                stt_event.chat_name = self._chat_name or _lands
+            hook_runner.fire("post_stt", stt_event)
+            text = stt_event.input
+            if not (text and text.strip()):
+                logger.info("[CONV] turn: post_stt hook emptied the utterance, skipping")
+                return
+        gated = match_start_word(text, self._start_word, self._start_word_fuzzy)
+        if gated is None:
+            logger.info("[CONV] turn: start word not matched, ignoring utterance")
+            return
+        text = gated.strip()
+        if not text:
+            logger.info("[CONV] turn: start word only, nothing to act on")
+            return
+        return text
+
     def _run_turn_as_owner(self, pcm):
         # A turn refused HERE (before the try below, whose finally gives the
         # floor back) must give it back itself: the engine went to RESPONDING
@@ -272,6 +322,10 @@ class ConversationDriver:
             from core.voice_privacy import stt_gate_reason, tts_gate_reason
             # (a room: nothing is spoken at this door, the seats' own turns are gated where they speak)
             _gate = stt_gate_reason(_settings) or ('' if _room else tts_gate_reason(_settings))
+            if self.neon_chat and (_lands != self.neon_chat or _room or _settings.get('private_chat')
+                                   or _spoken_in[1] or self._session_over):
+                _gate = "Gemini voice stopped. Reopen it in the original non-private chat."
+                self._session_over = True
             if not _gate and self._chat_name and _settings.get('private_chat') is True:
                 # A CALL (a phone, a voice channel) is turned away from a private
                 # chat where it starts (manager.start_external), once. A chat
@@ -315,51 +369,13 @@ class ConversationDriver:
         my_gen = None
         _foreign, _queue_chat = False, ''
         try:
-            # stt_audio: plugins read the voice while Whisper reads the words.
-            # Skipped when Discord's per-speaker bridge already holds the text
-            # (pcm is a second of placeholder silence then). A call carries
-            # someone else's voice: its own lane, so plugins can tell.
-            utterance = None
-            if not getattr(self, '_discord_pending_text', None):
-                from core.stt.utterance import heard
-                utterance = heard(pcm, rate=self.sample_rate, chat=_lands,
-                                  lane='call' if self._chat_name else 'conversation')
-            text = self._transcribe_fn(pcm)
-            if not (text and text.strip()):
-                logger.info("[CONV] turn: no usable speech, skipping")
-                return
-            # post_stt hook — same contract as the wakeword and /api/stt
-            # lanes (H8 class): plugins can correct/translate/normalize the
-            # transcription. Conversation mode was the only STT lane that
-            # bypassed it. Fires before start-word matching so a correction
-            # can rescue a mis-heard start word.
-            from core.hooks import hook_runner, HookEvent
-            if hook_runner.has_handlers("post_stt"):
-                import config as _config
-                # `lane` as on stt_audio: 'call' = a bound session (a phone
-                # call, a voice channel), one per chat - a plugin can tell its
-                # own caller's words from a desk mic's in the same chat.
-                stt_event = HookEvent(input=text, config=_config,
-                                      metadata={"system": self.system, "utterance": utterance,
-                                                "lane": 'call' if self._chat_name else 'conversation'})
-                if self._chat_name or _lands:
-                    # A call's own chat, or where the desk's voice lands (a
-                    # room on the screen): never whatever the pointer is on.
-                    # Privacy is resolved for the chat this turn runs in.
-                    stt_event.chat_name = self._chat_name or _lands
-                hook_runner.fire("post_stt", stt_event)
-                text = stt_event.input
-                if not (text and text.strip()):
-                    logger.info("[CONV] turn: post_stt hook emptied the utterance, skipping")
+            if self.neon_chat:
+                from core.conversation.neon import LABEL
+                text = LABEL
+            else:
+                text = self._transcript(pcm, _lands)
+                if not text:
                     return
-            gated = match_start_word(text, self._start_word, self._start_word_fuzzy)
-            if gated is None:
-                logger.info("[CONV] turn: start word not matched, ignoring utterance")
-                return
-            text = gated.strip()
-            if not text:
-                logger.info("[CONV] turn: start word only, nothing to act on")
-                return
             # ...and again now the words are ready: transcription took time,
             # and the chat they were spoken to may have left meanwhile
             if not self._chat_name:
@@ -373,7 +389,8 @@ class ConversationDriver:
                         pass
                     self._cue("error")
                     return
-            logger.info("[CONV] turn: transcribed user utterance -> streaming")
+            logger.info("[CONV] turn: Neon audio -> streaming" if self.neon_chat else
+                        "[CONV] turn: transcribed user utterance -> streaming")
 
             try:
                 _active = self.system.llm_chat.session_manager.get_active_chat_name()
@@ -414,7 +431,7 @@ class ConversationDriver:
                 # A newer utterance superseded this one while it waited in line
                 # (the caller said "hello?" twice): its turn is moot — running it
                 # would feed a stale reply into the newer turn's sink (2026-10-07).
-                if my_gen != self._turn_gen:
+                if my_gen != self._turn_gen or (self.neon_chat and self._session_over):
                     logger.info("[CONV] queued utterance superseded before it ran — skipped")
                     return
                 # The chat this utterance was queued on, not whatever is active
@@ -445,6 +462,13 @@ class ConversationDriver:
                     # the turn stays unarmed and ends on its own. 2026-10-17.
                     from core.tts.tts_client import local_playback_on
                     muted_here = not self._chat_name and not local_playback_on()
+                    if self.neon_chat:
+                        from core.conversation.neon import NeonTurn
+                        self._neon_stream = stream
+                        if self._session_over:
+                            return
+                        stream.neon_turn = NeonTurn(pcm, self.sample_rate, self.neon_chat)
+                        stream.suppress_tts = muted_here
                     for event in stream.chat_stream(text):
                         et = event.get("type") if isinstance(event, dict) else None
                         # D1: arm only on tts_chunk (real audio), NOT "content". Thinking
@@ -463,6 +487,10 @@ class ConversationDriver:
                                      "chat": _queue_chat or None, "foreign": _foreign})
                         elif et == "tts_chunk":
                             sink.feed_chunk(event)
+                        elif self.neon_chat and et == "notice":
+                            sink.notice(event.get("message") or "Check the chat for details.")
+                        elif self.neon_chat and et == "final" and event.get("error"):
+                            sink.notice("Gemini voice failed. Check the chat and its Neon model selection.")
                         elif et == "error":
                             # chat_stream signals some faults as yielded events, not
                             # raises (e.g. private-prompt block). Surface them like
@@ -471,6 +499,9 @@ class ConversationDriver:
                         if getattr(stream, "cancel_flag", False):
                             break
                 finally:
+                    if self.neon_chat and self._neon_stream is stream:
+                        self._neon_stream = None
+                        stream.neon_turn = None
                     self.system.llm_chat.end_stream(sid, chat)
                     # _turn_chat is kept until her audio has finished (the
                     # outer finally): a barge-in during her last words used to
@@ -485,6 +516,8 @@ class ConversationDriver:
                 _body()
         except Exception as e:
             logger.error(f"[CONV] streaming turn failed: {e}")
+            if self.neon_chat and self._sink:
+                self._sink.notice("Gemini voice failed. Check the chat and its Neon model selection.")
             # Spoken failure cue: a dead provider must not read as a hung line.
             # Surfaces that wired cues (phone) play a canned "sorry, I glitched"
             # — pre-synthesized, so it works even when TTS is the thing that died.

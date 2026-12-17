@@ -66,8 +66,16 @@ class BrowserConversationSource:
         self._thread.start()
         logger.info("[CONV] browser source started")
 
+    def notice(self, message):
+        self._send({"type": "notice", "msg": message})
+
     def close(self):
         self._running = False
+        if self.driver.neon_chat:
+            self.driver._session_over = True
+            stream = getattr(self.driver, "_neon_stream", None)
+            if stream is not None:
+                stream.cancel_flag = True
         self._stop_flag.set()
         self._playback_done.set()       # unblock wait() — the WS is gone
         self._send({"type": "bye"})     # nudge a still-alive client to close its side

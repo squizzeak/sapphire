@@ -489,6 +489,7 @@ const createMessage = (msg, idx = null, total = null, isHistoryRender = false) =
             if (blockedBy) line.appendChild(createElem('span', { class: 'mm-cutoff mm-blocked', title: 'The provider stopped this reply' },
                 `\u26D4 blocked${blockedBy.category ? ': ' + blockedBy.category : ''} · `));
             line.appendChild(document.createTextNode(parts.join(' · ')));
+            if (used.speech) line.appendChild(createElem('div', { class: 'mm-speech' }, used.speech));
             metaDiv.appendChild(line);
             if (gen) {
                 // Detail accordion — raw numbers, full identifiers. Thinking is

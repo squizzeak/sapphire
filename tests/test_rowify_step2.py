@@ -52,6 +52,24 @@ def db_chat(tmp_path, chat):
     return row
 
 
+def test_speech_usage_updates_only_the_original_reply(chat_env, tmp_path):
+    mgr = chat_env()
+    meta = {"model": "gemini-4-neon", "audio_usage": {"mic": 83}}
+    mgr.add_assistant_final("first", metadata=meta)
+    mgr.add_assistant_final("second", metadata={"model": "another"})
+    counts = {"mic": 83, "tts": {"input": 4, "output": 28}}
+    assert not mgr.finish_audio_usage("another", meta, counts)
+    assert not mgr.finish_audio_usage("default", dict(meta), counts)
+    assert mgr.finish_audio_usage("default", meta, counts)
+    assert mgr.get_messages()[0]["metadata"]["audio_usage"] == counts
+    stored = [json.loads(row["message_json"]) for row in db_rows(tmp_path, "default")]
+    assert stored == mgr.get_messages()
+    assert "audio_usage" not in stored[1]["metadata"]
+    mgr.remove_last_messages(2)
+    assert not mgr.finish_audio_usage("default", meta, counts)
+    assert db_rows(tmp_path, "default") == []
+
+
 class TestT5BornRows:
     def test_new_chat_is_rows_format_and_round_trips(self, chat_env, tmp_path):
         mgr = chat_env()

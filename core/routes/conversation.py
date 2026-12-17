@@ -50,7 +50,15 @@ async def conversation_ws(websocket: WebSocket):
     # old socket, which is told "bye" (another tab, or this same tab back before
     # the server noticed its old socket was dead). Never stop+start: no flap.
     src = None
+    neon = websocket.query_params.get("neon") == "1"
     if system.conversation_mode_enabled:
+        # Never adopt a microphone into or out of an explicitly authorized cloud session.
+        active_driver = getattr(system.conversation_session, "driver", None)
+        if neon or getattr(active_driver, "neon_chat", None):
+            await websocket.accept()
+            await websocket.send_json({"type": "error", "msg": "Turn off the current conversation first."})
+            await websocket.close(code=4409)
+            return
         if mgr.anothers_browser():
             # another person's tab has the one browser session: it is not this socket's to adopt or to end
             await websocket.accept()
@@ -69,14 +77,26 @@ async def conversation_ws(websocket: WebSocket):
             return
 
     await websocket.accept()
-    if src is None:
+    if neon:
+        # Keep chat names out of URLs and access logs. No audio until confirmed.
+        try:
+            hello = await asyncio.wait_for(websocket.receive_json(), timeout=5)
+            chat = hello.get("chat") if isinstance(hello, dict) else None
+            if not isinstance(chat, str) or not chat:
+                raise ValueError
+        except (ValueError, KeyError, asyncio.TimeoutError, WebSocketDisconnect):
+            await websocket.close(code=4500)
+            return
+        src = await asyncio.to_thread(mgr.start_browser, send_fn, chat)
+    elif src is None:
         src = await asyncio.to_thread(mgr.start_browser, send_fn)
     if src is None:
         await websocket.send_json({"type": "error",
                                    "msg": getattr(mgr, "refused", "") or "could not start conversation mode"})
         await websocket.close(code=4500)             # a refusal — the client doesn't retry it
         return
-    mgr.remember("browser")
+    if not neon:
+        mgr.remember("browser")
 
     async def _pump_out():
         while True:
@@ -88,6 +108,8 @@ async def conversation_ws(websocket: WebSocket):
     code, why = None, ""
     sender = asyncio.create_task(_pump_out())
     try:
+        if neon:
+            await websocket.send_json({"type": "ready"})
         while True:
             message = await websocket.receive()
             if not src.owned_by(send_fn):
@@ -127,10 +149,10 @@ async def conversation_ws(websocket: WebSocket):
         if not src.owned_by(send_fn):
             pass
         elif system.conversation_session is src:
-            if code in (None, 1000, 1001, 1005) or not mgr.park_browser(src):
+            if neon or code in (None, 1000, 1001, 1005) or not mgr.park_browser(src):
                 # only the Off button (1000) or a client bye is a choice; a closed
                 # tab (1001) or an error keeps 'browser' so that tab resumes on load
-                if code == 1000 or why == "client bye":
+                if not neon and (code == 1000 or why == "client bye"):
                     mgr.remember("off")
                 await asyncio.to_thread(mgr.stop)
         else:

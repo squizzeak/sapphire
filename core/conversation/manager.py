@@ -212,23 +212,41 @@ class ConversationManager:
             logger.info(f"[CONV] start_local -> {'ON' if ok else 'failed (wakeword intact)'}")
             return ok
 
-    def start_browser(self, send_fn):
+    def start_browser(self, send_fn, neon_chat=None):
         """Enter true speech mode fed by a connected browser WS (v3 browser endpoint).
 
         `send_fn(dict)` must be thread-safe and never raise — the WS route bridges
         it onto its asyncio loop. Returns the BrowserConversationSource (the route
         pumps PCM/control into it) or None if the mode couldn't start.
         """
-        if self.active or self._refuse_without_stt():
+        if self.active or (neon_chat is None and self._refuse_without_stt()):
             return None
-        self.driver = self._build_driver()
+        driver = self._build_driver()
+        if neon_chat is not None:
+            from core.voice_privacy import voice_lands
+            from core.conversation.driver import _is_room
+            from core.conversation.neon import MODEL
+            self.refused = ""
+            if not neon_chat or voice_lands(self.system) != (neon_chat, False) or _is_room(neon_chat):
+                self.refused = "Gemini voice requires the open non-private chat."
+                return None
+            if driver._start_word.strip():
+                self.refused = "Gemini voice has no transcription to check a start word. Turn it off first."
+                return None
+            settings = self.system.llm_chat.session_manager.get_settings_for(neon_chat)
+            if (not isinstance(settings, dict) or settings.get('llm_primary', 'auto') not in ('auto', 'gemini')
+                    or (settings.get('llm_model') or MODEL) != MODEL):
+                self.refused = "Select Gemini 4 Neon for this chat first."
+                return None
+            driver.neon_chat = neon_chat
         gate = self._build_gate()
         from core.conversation.browser_source import BrowserConversationSource
-        src = BrowserConversationSource(self.driver, gate, send_fn)
+        src = BrowserConversationSource(driver, gate, send_fn)
 
         def acquire():
             src.start()
-            self.driver.set_sink(src)      # source IS the sink (duplex pattern)
+            self.driver = driver
+            driver.set_sink(src)      # source IS the sink (duplex pattern)
             return src
 
         ok = self.system.enter_conversation_mode_external(acquire, source_label="browser")

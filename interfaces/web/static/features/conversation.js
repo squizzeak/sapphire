@@ -48,6 +48,9 @@ let lastStreamId = null;
 let turnOpen = false;   // fallback stream tracking when chunks carry no stream_id
 let idlePoll = null;
 let wanted = false;
+let neonChat = null;
+let ready = false;
+export const isNeon = () => !!neonChat;
 
 const FLAG = 'sapphire-convo-browser';
 const _remember = (on) => {
@@ -66,6 +69,10 @@ export const isWanted = () => wanted;      // on, or between retries — truer t
 // can't have the old socket's late onclose touch the new session.
 export const stop = () => {
     wanted = false;
+    if (neonChat && (turnOpen || idlePoll)) audio.stop(true);
+    neonChat = null;
+    ready = false;
+    turnOpen = false;
     _remember(false);
     _teardown();
 };
@@ -124,6 +131,13 @@ const _watchForIdle = () => {
 
 const _onMessage = (msg) => {
     switch (msg.type) {
+        case 'ready':
+            ready = true;
+            showToast('Gemini voice is listening in this chat.', 'info');
+            break;
+        case 'notice':
+            showToast(msg.msg, 'warning');
+            break;
         case 'tts_chunk': {
             const sid = msg.stream_id || null;
             if ((sid && sid !== lastStreamId) || (!sid && !turnOpen)) {
@@ -150,6 +164,11 @@ const _onMessage = (msg) => {
             stop();
             break;
         case 'error':
+            if (neonChat) {
+                showToast(msg.msg, 'error');
+                stop();
+                return;
+            }
             console.error('[CONV-WS] server error:', msg.msg);   // the close code that follows says it
             break;
     }
@@ -157,7 +176,12 @@ const _onMessage = (msg) => {
 
 // `auto` = a resume on page load, not a click: failures stay quiet (no alert),
 // and an AudioContext the browser holds suspended until a gesture wakes on one.
-export const start = async ({ auto = false } = {}) => {
+export const start = async ({ auto = false, neon = false } = {}) => {
+    const chat = neon ? getViewedChat() : null;
+    if (neon && !chat) {
+        showToast('Open a non-private chat to start Gemini voice.', 'warning');
+        return false;
+    }
     if (wanted) {                       // already on — or between retries: reconnect now
         if (!ws) { clearTimeout(retryTimer); retryTimer = null; _connect(); }
         return true;
@@ -187,14 +211,22 @@ export const start = async ({ auto = false } = {}) => {
         if (!auto) showToast("Conversation mode couldn't start the mic. Reload the page and try again.", 'error');
         return false;
     }
+    neonChat = chat;
+    ready = !neon;
     const rate = ctx.sampleRate;
     workletNode.port.onmessage = (e) => {
         if (!ws || ws.readyState !== WebSocket.OPEN) return;   // dropped: frames go nowhere
+        if (!ready) return;
+        if (neonChat && getViewedChat() !== neonChat) {
+            stop();
+            showToast('Gemini voice stopped because the chat changed.', 'info');
+            return;
+        }
         const i16 = _toInt16(_downsample(e.data, rate, TARGET_RATE));
         try { ws.send(i16.buffer); } catch {}
     };
     wanted = true;
-    _remember(true);
+    _remember(!neon);
     retries = 0;
     droppedAt = 0;
     _connect();
@@ -216,11 +248,13 @@ const _wakeOnGesture = () => {
 
 const _connect = () => {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const sock = new WebSocket(`${proto}//${location.host}/ws/conversation`);
+    const sock = new WebSocket(`${proto}//${location.host}/ws/conversation${neonChat ? '?neon=1' : ''}`);
     sock.binaryType = 'arraybuffer';
     ws = sock;
 
     sock.onopen = () => {
+        if (sock !== ws) return;
+        if (neonChat) sock.send(JSON.stringify({ chat: neonChat }));
         if (ctx?.state === 'suspended') ctx.resume().catch(() => {});
         console.log(`[CONV-WS] connected (capture @${ctx?.sampleRate}Hz -> 16k)` +
                     (droppedAt ? ` after a ${Math.round((Date.now() - droppedAt) / 1000)}s drop` : ''));
@@ -237,6 +271,11 @@ const _connect = () => {
         console.log(`[CONV-WS] closed (${e.code}${e.reason ? ' ' + e.reason : ''})`);
         if (sock !== ws) return;        // stop() already tore this one down
         ws = null;
+        if (neonChat) {
+            stop();
+            showToast('Gemini voice disconnected. Select it again to resume.', 'warning');
+            return;
+        }
         const refused = CLOSE_WORDS[e.code];
         if (refused) showToast(refused, 'error');
         if (!wanted || REFUSALS.has(e.code)) { stop(); return; }

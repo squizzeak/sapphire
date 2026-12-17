@@ -60,6 +60,19 @@ eq(u.line, ['1.0k in / 77 out', 'cache 50%', '4 calls'], 'a removed tool row doe
 u = usage({ tokens: { prompt: 100, content: 5 }, cumulative_tokens: { iterations: 1, prompt: 100, completion: 5 } });
 eq(u.line, ['100 in / 5 out'], 'a one-call total changes nothing');
 
+const audio = { mic: 83, tts: { model: 'gemini-3.8-flash-tts', input: 45, output: 1307, calls: 2, reported: 2 } };
+u = usage({ tokens: { prompt: 123, content: 3 }, audio_usage: audio });
+eq(u.line, ['123 in / 3 out', '83 mic'], 'mic already included in Neon input');
+eq(u.speech, 'gemini-3.8-flash-tts · 45 text in / 1.3k audio out', 'speech gets its own model line');
+ok(u.rows.includes('Microphone · 83 audio tokens included in input'), 'mic is a subset');
+ok(u.rows.at(-1).includes('1307 audio out · 2 calls'), 'raw audio counts and request count');
+u = usage({ ...sixCalls, audio_usage: { mic: 83 } });
+ok(!u.speech && u.line.at(-1) === '83 mic (1st call)', 'muted tool turn keeps original mic only');
+u = usage({ audio_usage: { mic: null, tts: { ...audio.tts, reported: 1 } } });
+ok(u.speech.endsWith('1/2 calls reported') && !u.line.length, 'incomplete usage labelled');
+u = usage({ audio_usage: { tts: { calls: 1, reported: 0 } } });
+ok(u.speech.includes('usage unavailable') && !u.speech.includes('0 audio'), 'missing usage is unknown');
+
 // ── junk in, nothing out ──
 eq(usage(null).line, [], 'no metadata: no parts');
 eq(usage({}).line, [], 'no tokens: no parts');

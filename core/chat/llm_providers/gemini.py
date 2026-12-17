@@ -56,7 +56,7 @@ def _parts(content):
     return parts
 
 
-def _history(messages):
+def _history(messages, microphone=None):
     """Rebuild ordinary chat context without replaying previous native calls."""
     steps = []
     receipts = {m.get("tool_call_id") for m in messages if m.get("role") == "tool"}
@@ -71,6 +71,9 @@ def _history(messages):
             # Historical receipts are context only. Never manufacture signed steps.
             parts.insert(0, {"type": "text", "text": f"[Earlier tool result: {msg.get('name', 'tool')}]"})
         if role == "user":
+            if microphone and msg.get("_gemini_audio") is True:
+                parts.append(microphone)
+                microphone = None
             parts.extend({"type": "video", "uri": f"https://www.youtube.com/watch?v={vid}"}
                          for vid in msg.get("_gemini_videos", ()))
         if not parts:
@@ -80,6 +83,8 @@ def _history(messages):
             steps[-1]["content"].extend(parts)
         else:
             steps.append({"type": kind, "content": parts})
+    if microphone:
+        raise GeminiError("The voice message was removed before transmission.")
     return steps
 
 
@@ -171,6 +176,11 @@ class GeminiProvider(BaseProvider):
         self.end_turn()
 
     def end_turn(self):
+        self.microphone = None
+        self.voice_instruction = None
+        self._reset_chain()
+
+    def _reset_chain(self):
         self._previous = None
         self._pending = {}
 
@@ -238,6 +248,8 @@ class GeminiProvider(BaseProvider):
                 "generation_config": _generation(model, self.config, params)}
         instructions = "\n\n".join(b["text"] for m in messages if m.get("role") == "system"
                                     for b in _parts(m.get("content")) if b["type"] == "text")
+        if self.voice_instruction:
+            instructions = (instructions + "\n\n" + self.voice_instruction).strip()
         if instructions:
             body["system_instruction"] = instructions
         if tools:
@@ -249,7 +261,7 @@ class GeminiProvider(BaseProvider):
             body["previous_interaction_id"] = self._previous
             body["input"] = self._results(messages)
         else:
-            body["input"] = _history(messages)
+            body["input"] = _history(messages, self.microphone)
         return body
 
     def _run(self, messages, tools, params, stream):
@@ -258,7 +270,7 @@ class GeminiProvider(BaseProvider):
             body = self._request(messages, tools, params or {}, stream)
         finally:
             # A failed continuation must never be replayed by a later request.
-            self.end_turn()
+            self._reset_chain()
         video = any(m.get("_gemini_videos") for m in messages)
         try:
             with self._client.stream("POST", self.root + "/interactions", headers=self._headers(),
@@ -350,6 +362,9 @@ class GeminiProvider(BaseProvider):
                  "cache_read_tokens": cached}
         if "total_thought_tokens" in u:
             usage["reasoning_tokens"] = u["total_thought_tokens"]
+        for part in u.get("input_tokens_by_modality") or []:
+            if isinstance(part, dict) and part.get("modality") == "audio":
+                usage["audio_input_tokens"] = part.get("tokens")
         if tools_out:
             self._previous = interaction_id
             self._pending = {tc.id: tc.name for tc in tools_out}

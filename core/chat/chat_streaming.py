@@ -348,6 +348,21 @@ class StreamingChat:
             except Exception as e:
                 logger.warning(f"[STREAMING] stop_tts failed: {e}")
 
+    def _finish_speech(self, tts_pump, neon, metadata):
+        try:
+            yield from tts_pump.flush_and_close()
+        finally:
+            # Preserve early text delivery. Speech usage arrives on a separate
+            # stream, often seconds after the assistant message was saved.
+            if neon and metadata:
+                usage = neon.audio_usage()
+                if usage != metadata.get("audio_usage"):
+                    try:
+                        if not self.main_chat.session_manager.finish_audio_usage(neon.chat, metadata, usage):
+                            logger.debug("[VOICE] reply unavailable for final audio counts")
+                    except Exception:
+                        logger.warning("[VOICE] Could not save speech token counts", exc_info=True)
+
     def _emit_llm_done(self, tts_pump, refused=False):
         """The LLM half of the turn is over — history row written, metrics
         saved. Returns the wire event. The audio tail (flush_and_close) can
@@ -492,7 +507,10 @@ class StreamingChat:
         # cancel_check lambda lets flush_and_close bail mid-drain when
         # the user hits Stop AFTER the LLM is done but synth is still
         # finishing (M7 stop coordination).
+        neon = getattr(self, "neon_turn", None)
         tts_pump = StreamingTTSPump(
+            provider_override=neon,
+            voice_override=neon.voice if neon else None,
             system=self.main_chat.system,
             cancel_check=lambda: self.cancel_flag or self.tts_stopped,
             # Set by the conversation driver for phone calls (sentence-split =
@@ -507,7 +525,7 @@ class StreamingChat:
             disabled=bool(getattr(self, "suppress_tts", False)),
             # A device's turn (cadence.run_turn stream_speech): the pump runs
             # whatever the streaming switch says, gated by THAT chat's settings.
-            force=bool(getattr(self, "tts_force", False)),
+            force=neon is not None or bool(getattr(self, "tts_force", False)),
             chat_settings=getattr(self, "tts_chat_settings", None),
             # Where the chunks play. A web turn plays here (the browser), so
             # Settings > Voice > Play speech here governs it; a satellite's
@@ -919,8 +937,10 @@ class StreamingChat:
                         self._add_user(user_input, source=getattr(self, 'turn_source', None))
                     else:
                         self._add_user(user_content, source=getattr(self, 'turn_source', None))
-                else:
+                elif neon is None:
                     self._add_user(user_input, source=getattr(self, 'turn_source', None))
+                # Direct audio: keep the user row pending until Neon supplies
+                # the caption. The ordinary error path can still write LABEL.
             else:
                 logger.info("[CONTINUE] Skipping user message addition (continuing from existing)")
             
@@ -1043,6 +1063,8 @@ class StreamingChat:
                 }
 
             provider_key, provider, model_override = self.main_chat._select_provider()
+            if neon is not None:
+                neon.bind(provider_key, provider, model_override or provider.model, chat_name, chat_settings, _live)
             if isinstance(provider, GeminiProvider) and _live and not (continue_from or skip_user_message):
                 provider.attach_videos(_live, getattr(self, 'composer_text', ''), user_input)
 
@@ -1110,6 +1132,9 @@ class StreamingChat:
                 {**getattr(config, 'LLM_PROVIDERS', {}), **getattr(config, 'LLM_CUSTOM_PROVIDERS', {})}
             )
             
+            if neon:
+                gen_params = {**gen_params, "reasoning_effort": "low", "reasoning_summary": "none"}
+
             # Pass model override to provider if set
             if model_override:
                 gen_params['model'] = model_override
@@ -1190,7 +1215,8 @@ class StreamingChat:
                         tools=enabled_tools if enabled_tools else None,
                         generation_params=_gp
                     )
-                    for event in self.current_stream:
+                    events = neon.direct(self.current_stream) if neon is not None else self.current_stream
+                    for event in events:
                         chunk_count += 1
                         
                         # Start timing from first actual chunk (not stream creation)
@@ -1203,7 +1229,10 @@ class StreamingChat:
                             break
                         
                         event_type = event.get("type")
-                        
+                        if neon and self._user_row_pending and event_type in ("content", "tool_call", "done"):
+                            self._add_user(neon.transcript or self._user_row_pending,
+                                           source=getattr(self, 'turn_source', None))
+
                         if event_type == "content":
                             text = event.get("text", "")
                             # Close thinking tag if transitioning from think to prose
@@ -1215,7 +1244,7 @@ class StreamingChat:
                             # Streaming TTS: push the same text to the chunker.
                             # Returned events are tts_stream_start (first push)
                             # and any tts_chunks whose synth completed in time.
-                            for tts_ev in tts_pump.push(text):
+                            for tts_ev in tts_pump.push(event.get('speech_text', text) if neon else text):
                                 yield tts_ev
 
                         elif event_type == "thinking":
@@ -1273,6 +1302,9 @@ class StreamingChat:
                                 yield {"type": "content", "text": _think.CLOSE + "\n\n"}
                                 in_thinking = False
                             
+                            if neon:
+                                # Start the last sentence while usage and history are saved.
+                                yield from tts_pump.pause()
                             final_response = event.get("response")
                             # Capture thinking data from done event
                             if event.get("thinking"):
@@ -1332,6 +1364,8 @@ class StreamingChat:
                     metadata = usage_metadata(provider_key, effective_model, final_response, current_content,
                                               current_thinking, first_chunk_time or time.time(), time.time(), provider)
                 budget.learn(_fit, (metadata or {}).get("tokens"))
+                if neon and metadata:
+                    metadata["audio_usage"] = neon.audio_usage()
                 
                 # a tool-call row gets no "Press Continue" note: its bad-args result is the signal
                 _stamp_finish(metadata, finish, (prefill or '') + current_content if has_prefill else current_content,
@@ -1780,8 +1814,7 @@ class StreamingChat:
                     yield self._emit_llm_done(tts_pump)
 
                     # Flush remaining audio chunks (blocks on synth) + tts_stream_end
-                    for tts_ev in tts_pump.flush_and_close():
-                        yield tts_ev
+                    yield from self._finish_speech(tts_pump, neon, metadata)
 
                     yield {"type": "final", "text": full_content,
                            "cancelled": False, "error": False, "finish": finish}
@@ -1816,6 +1849,8 @@ class StreamingChat:
                         metadata = usage_metadata(provider_key, effective_model, None, current_content,
                                                   current_thinking, first_chunk_time or time.time(), time.time(), provider)
                         metadata["stopped"] = True
+                        if neon:
+                            metadata["audio_usage"] = neon.audio_usage()
                     except Exception as e:
                         logger.debug(f"[STREAMING] no footer for the stopped reply: {e}")
                         metadata = None
@@ -1886,7 +1921,7 @@ class StreamingChat:
                 in_thinking = False
                 final_start_time = time.time()
                 
-                for event in final_stream:
+                for event in (neon.direct(final_stream) if neon else final_stream):
                     if self.cancel_flag:
                         break
                     
@@ -1899,7 +1934,7 @@ class StreamingChat:
                             in_thinking = False
                         final_content += chunk
                         yield {"type": "content", "text": chunk}
-                        for tts_ev in tts_pump.push(chunk):
+                        for tts_ev in tts_pump.push(event.get("speech_text", chunk) if neon else chunk):
                             yield tts_ev
 
                     elif event_type == "thinking":
@@ -1931,6 +1966,8 @@ class StreamingChat:
                                                     final_content, final_thinking, final_start_time, time.time(), provider)
                 
                 budget.learn(_fit, (final_metadata or {}).get("tokens"))
+                if neon and final_metadata:
+                    final_metadata["audio_usage"] = neon.audio_usage()
                 forced_finish = getattr(forced_final_response, 'finish_reason', None)
                 _stamp_finish(final_metadata, forced_finish, final_content, provider_key,
                               response=forced_final_response)
@@ -1991,8 +2028,7 @@ class StreamingChat:
                 yield self._emit_llm_done(tts_pump)
 
                 # Flush streaming TTS for the forced-final path too.
-                for tts_ev in tts_pump.flush_and_close():
-                    yield tts_ev
+                yield from self._finish_speech(tts_pump, neon, final_metadata)
 
                 _forced_text, _forced_error = full_final, False
 

@@ -42,7 +42,7 @@ async function _setLocal(enabled) {
     state.setConvo({ enabled: on, source: on ? 'local' : null });   // SSE confirms
 }
 
-// mode: 'off' | 'local' | 'browser'
+// mode: 'off' | 'local' | 'browser' | 'neon'
 export async function setConvo(mode) {
     const cur = getConvo();
     try {
@@ -61,9 +61,15 @@ export async function setConvo(mode) {
         } else if (mode === 'local') {
             if (cur.source === 'browser' || conversation.isWanted()) conversation.stop();
             await setLocal(true);
-        } else if (mode === 'browser') {
+        } else if (mode === 'browser' || mode === 'neon') {
+            const neon = mode === 'neon';
+            if (conversation.isWanted() && neon !== conversation.isNeon()) {
+                showToast('Choose Off before switching microphone routes.', 'info');
+                paintSegment();
+                return;
+            }
             if (cur.source === 'local' && cur.enabled) await setLocal(false);
-            if (!(await conversation.start())) { paintSegment(); return; }   // start() said why
+            if (!(await conversation.start({ neon }))) { paintSegment(); return; }   // start() said why
             // Browser truth arrives via the SSE; state is still stale here --
             // painting now flashed 'off' after the (slow) mic-permission
             // start (S2 #2b).
@@ -79,10 +85,11 @@ export async function setConvo(mode) {
 // is in flight (local/off only — a browser start waits on the mic-permission
 // prompt, so it lights from the event).
 export function paintSegment(optimistic) {
-    const seg = document.getElementById('conv-seg');
+    const seg = document.getElementById('mic-flyout');
     if (!seg) return;
     const c = getConvo();
-    const cur = optimistic ?? (isOurs(c) ? c.source : 'off');
+    const source = c.source === 'browser' && conversation.isNeon() ? 'neon' : c.source;
+    const cur = optimistic ?? (isOurs(c) ? source : 'off');
     seg.querySelectorAll('[data-conv]').forEach(b => b.classList.toggle('active', b.dataset.conv === cur));
 }
 
@@ -111,10 +118,10 @@ export function initConvo() {
             else if (conversation.remembered() && !d.enabled) resumeBrowser();
         })
         .catch(() => {});
-    document.getElementById('conv-seg')?.addEventListener('click', (e) => {
+    document.getElementById('mic-flyout')?.addEventListener('click', (e) => {
         const b = e.target.closest('[data-conv]');
         if (!b) return;
-        if (b.dataset.conv !== 'browser') paintSegment(b.dataset.conv);
+        if (!['browser', 'neon'].includes(b.dataset.conv)) paintSegment(b.dataset.conv);
         setConvo(b.dataset.conv);
     });
 }

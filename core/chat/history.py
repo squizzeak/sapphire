@@ -4904,6 +4904,46 @@ class ChatSessionManager:
         _landed(self._effective_chat_name(), "assistant")
         publish(Events.MESSAGE_ADDED, {"role": "assistant", "chat_name": self._effective_chat_name()})
 
+    @_the_open_chats(False)
+    def finish_audio_usage(self, chat_name, metadata, usage):
+        """Speech can finish after the text has landed. Update just that reply,
+        even if another message arrived during playback. Never guess by position."""
+        with self._lock:
+            if (self._effective_chat_name() != chat_name or chat_name in self._rows_degraded
+                    or self._kept_from_key(chat_name)):
+                return False
+            history = self._effective_chat()
+            messages = history.messages
+            index = next((i for i in reversed(range(len(messages)))
+                          if messages[i].get("metadata") is metadata), None)
+            if index is None or messages[index].get("role") != "assistant":
+                return False
+            row = messages[index]
+            state = (self._rows_state.get(chat_name) if history is self.current_chat
+                     else getattr(history, "_rows_state", None))
+            with self._get_connection() as conn:
+                if self._is_vaulted_conn(conn, chat_name):
+                    return False
+                if state:
+                    # A full history resync could overwrite concurrent appends. Compare
+                    # the original payload too, in case this row was edited or removed.
+                    updated = {**row, "metadata": {**metadata, "audio_usage": usage}}
+                    changed = conn.execute(
+                        "UPDATE chat_messages SET message_json = ? "
+                        "WHERE chat_name = ? AND seq = ? AND message_json = ?",
+                        (self._row_json(updated), chat_name, state["offset"] + index, self._row_json(row)))
+                    if not changed.rowcount:
+                        return False
+                    conn.commit()
+                    metadata["audio_usage"] = usage
+                    return True
+                # Legacy blob chats have no row watermark.
+                if not conn.execute("SELECT 1 FROM chats WHERE name = ? AND storage_format = 'blob'",
+                                    (chat_name,)).fetchone():
+                    return False
+            metadata["audio_usage"] = usage
+            return self._save_current_chat()
+
     @_the_open_chats(None)
     def add_message_pair(self, user_content: str, assistant_content: str):
         with self._lock:

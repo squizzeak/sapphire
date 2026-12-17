@@ -489,6 +489,7 @@ body {
 .mic-split:has(> #mic-btn.convo-on) > .mic-caret { border-color: var(--success, #22c55e); }
 .mic-split:has(> #mic-btn.stt-needs-restart:not(.tts-playing)) > .mic-caret { border-color: var(--warning, orange); }
 .mic-split:has(> #mic-btn.stt-disabled:not(.tts-playing):hover) > .mic-caret { border-color: var(--border); }
+.neon-note { max-width: 230px; margin-top: 6px; color: var(--text-muted); font-size: var(--font-xs); line-height: 1.4; }
 .mic-flyout-row { display: flex; align-items: center; gap: 8px; }
 .mic-flyout-row #volume-slider { flex: 1; min-width: 120px; }
 .mic-flyout-label {
@@ -4332,6 +4333,11 @@ div.hb-response-summary {
 .message-metadata-line {
     cursor: pointer;
     user-select: none;
+}
+
+.message-metadata-line .mm-speech {
+    padding-left: 1.1em;
+    margin-top: 0.2em;
 }
 
 .message-metadata-line .mm-chev {

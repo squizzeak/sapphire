@@ -67,5 +67,27 @@ export function usage(meta) {
         if (firstIn > 0) rows.push(`1st call: ${fmt(firstIn)} in, ${firstPct}% cached`);
     }
     if (tok.estimated) rows.push('counts estimated — provider sent no usage');
+    const audio = meta?.audio_usage;
+    if (audio) {
+        const mic = audio.mic;
+        if (Number.isSafeInteger(mic) && mic >= 0) {
+            line.push(`${fmt(mic)} mic${many ? ' (1st call)' : ''}`);
+            rows.push(`Microphone · ${mic} audio tokens included in ${many ? 'first call ' : ''}input`);
+        } else {
+            rows.push('Microphone · audio token count unavailable');
+        }
+        // Speech runs separately. Keep it out of the chat model's context and cache totals.
+        const tts = audio.tts;
+        if (tts && num(tts.calls)) {
+            const model = tts.model || 'TTS';
+            const calls = num(tts.calls), reported = num(tts.reported);
+            const input = num(tts.input), output = num(tts.output);
+            const partial = reported < calls ? ` · ${reported}/${calls} calls reported` : '';
+            const counts = format => reported
+                ? `${format(input)} text in / ${format(output)} audio out` : 'usage unavailable';
+            rows.push(`${model} · ${counts(n => n)} · ${calls} ${calls === 1 ? 'call' : 'calls'}${partial}`);
+            return { line, rows, speech: `${model} · ${counts(fmt)}${partial}` };
+        }
+    }
     return { line, rows };
 }
