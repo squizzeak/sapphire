@@ -68,12 +68,12 @@ def test_strict_families_strip_all_knobs(model):
                                      "repeat_penalty", "top_k", "extra_body"))
 
 
-def test_gemini_drops_local_knobs_before_the_lift():
+def test_gemini_drops_local_knobs_from_interactions():
     g = GeminiProvider({"provider": "gemini", "base_url": "http://localhost:1/v1",
                         "api_key": "k", "model": "gemini-2.0-flash", "thinking_enabled": False})
-    out = g._transform_params_for_model({"temperature": 0.5, "repeat_penalty": 1.1,
-                                         "top_k": 5, "presence_penalty": 0.3})
-    assert out == {"temperature": 0.5}
+    out = g._request([], None, {"temperature": 0.5, "repeat_penalty": 1.1,
+                                "top_k": 5, "presence_penalty": 0.3}, False)
+    assert out["generation_config"] == {"temperature": 0.5, "thinking_summaries": "none"}
 
 
 # ── learn-once refusal ───────────────────────────────────────────────────────

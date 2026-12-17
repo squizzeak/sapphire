@@ -172,9 +172,11 @@ class ExecutionContext:
         # order left provider always-None and model stale in every
         # continuity run's mindpalace metadata.
         self.system_prompt = self._build_prompt()
+        from core.chat.llm_providers.gemini import filter_video_tool
         self.tools = self._resolve_tools()
-        self._allowed_tool_names = {t["function"]["name"] for t in (self.tools or []) if "function" in t}
         self.provider_key, self.provider, self.model_override = self._resolve_provider()
+        self.tools = filter_video_tool(self.provider, self.tools)
+        self._allowed_tool_names = {t["function"]["name"] for t in (self.tools or []) if "function" in t}
         self.scopes = self._build_scopes()
         self.gen_params = self._build_gen_params()
         self.tool_log = []  # List of tool names called during run()

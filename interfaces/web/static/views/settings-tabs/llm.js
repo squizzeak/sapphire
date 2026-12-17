@@ -109,7 +109,7 @@ export default {
 
                     let value = e.target.value;
                     if (field === 'youtube_enabled') value = e.target.checked;
-                    if (field === 'youtube_max_urls') {
+                    if (field === 'youtube_max_urls' || field === 'interaction_idle_minutes') {
                         if (!e.target.reportValidity()) return;
                         value = e.target.valueAsNumber;
                     }

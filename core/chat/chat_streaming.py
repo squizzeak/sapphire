@@ -10,6 +10,8 @@ from core.ui_markers import stage_cards, for_browser
 from core import think as _think
 from .llm_providers import GeminiProvider, LLMResponse, get_generation_params
 from .llm_providers.base import LENGTH_FINISH
+from .llm_providers.gemini import WATCH, filter_video_tool
+from .llm_providers.gemini_session import ChatTurn
 from .llm_errors import explain_block, explain_finish, is_context_error
 from . import budget
 from core import documents
@@ -977,6 +979,8 @@ class StreamingChat:
             # per-yield context resets, re-applied in execute_function()
             _scopes = self.main_chat.function_manager.snapshot_scopes()
 
+            provider_key, provider, model_override = self.main_chat._select_provider()
+
             # Send only enabled tools - model should only know about active tools
             # Snapshot names too — used to validate tool calls against what LLM actually received
             # Snapshot executors to protect against reload yanking executors mid-chat
@@ -1018,7 +1022,7 @@ class StreamingChat:
                 # and what the API key that started this turn may use, when a
                 # key did (v3 rung 4T-3c). In this closure, so the refresh
                 # after every tool cycle applies it again.
-                return self.main_chat.function_manager.cap_tools(tools)
+                return filter_video_tool(provider, self.main_chat.function_manager.cap_tools(tools))
 
             enabled_tools = _filtered_enabled_tools()
             _allowed_tool_names = {t["function"]["name"] for t in enabled_tools if "function" in t}
@@ -1062,7 +1066,6 @@ class StreamingChat:
                     "severity": "warning",
                 }
 
-            provider_key, provider, model_override = self.main_chat._select_provider()
             if neon is not None:
                 neon.bind(provider_key, provider, model_override or provider.model, chat_name, chat_settings, _live)
             if isinstance(provider, GeminiProvider) and _live and not (continue_from or skip_user_message):
@@ -1168,6 +1171,13 @@ class StreamingChat:
                 gp = gen_params if f.max_tokens == gen_params.get('max_tokens') else {**gen_params, 'max_tokens': f.max_tokens}
                 return f, gp
             _fit, _ctx_retried = None, False
+            gemini_turn = None
+            if isinstance(provider, GeminiProvider):
+                gemini_turn = ChatTurn(
+                    chat_name, provider, effective_model, chat_settings, enabled_tools,
+                    getattr(self, 'turn_source', None),
+                    eligible=not (skip_user_message or continue_from or has_prefill
+                                  or getattr(self, 'images_ephemeral', False) or self.brain))
 
             tool_call_count = 0
             loop_counts = {}  # per-turn per-tool call counts (loop guard); turn-local by design
@@ -1209,6 +1219,8 @@ class StreamingChat:
 
                 try:
                     _fit, _gp = _fitted(enabled_tools)
+                    if gemini_turn and iteration == 0:
+                        provider.begin_chat(gemini_turn, _fit.messages, _live, messages)
                     logger.info(f"[STREAM] Creating provider stream [{provider.provider_name}] (effective_model={effective_model})")
                     self.current_stream = provider.chat_completion_stream(
                         _fit.messages,
@@ -1547,7 +1559,12 @@ class StreamingChat:
                         try:
                             # the tool's own verdict (a failure returns text, it doesn't raise):
                             # live accordion, stored row and TOOL_COMPLETE all say the same
-                            function_result, tool_ok = self.main_chat.function_manager.execute_function(function_name, function_args, scopes=_scopes, allowed_tools=_allowed_tool_names, executor_snapshot=_executor_snapshot, with_success=True)
+                            executors = _executor_snapshot
+                            if function_name == WATCH and isinstance(provider, GeminiProvider):
+                                executors = provider.watch_executor(tool_call_id, executors)
+                            function_result, tool_ok = self.main_chat.function_manager.execute_function(
+                                function_name, function_args, scopes=_scopes, allowed_tools=_allowed_tool_names,
+                                executor_snapshot=executors, with_success=True)
                             # The tool came back after a newer turn took the
                             # chat (Stop, then a tool that ran on past the
                             # grace): its row and its images are not this
@@ -1807,6 +1824,10 @@ class StreamingChat:
                             input=user_input, response=full_content,
                             config=config, metadata={"system": self.main_chat.system}
                         ))
+
+                    if (gemini_turn and not self.cancel_flag and not self.outrun
+                            and full_content == current_content and not self.ephemeral):
+                        provider.finish_chat(gemini_turn, self.main_chat.session_manager)
 
                     # The turn's history is complete — tell the wire BEFORE the
                     # audio drain below, which blocks on synth (seconds on a

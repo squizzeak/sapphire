@@ -673,7 +673,7 @@ def test_her_own_turns_carry_their_origin_and_stamp_only_activity(monkeypatch):
     h.add_user_message('hi')
     assert h.messages[0]['origin'] == 'cadence' and 'origin' not in h.messages[1]
     src = (ROOT / 'core' / 'chat' / 'chat_streaming.py').read_text()
-    assert src.count("source=getattr(self, 'turn_source', None)") == 5     # + the failed turn's user row (hunt 20)
+    assert src.count("source=getattr(self, 'turn_source', None)") == 6     # includes the failed turn and Neon caption
     assert 'stream.turn_source = source' in (ROOT / 'core' / 'cadence.py').read_text()
     assert 'origin=f"task:' in (ROOT / 'core' / 'continuity' / 'executor.py').read_text()
 

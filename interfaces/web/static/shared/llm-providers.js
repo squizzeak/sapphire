@@ -272,17 +272,23 @@ export function renderProviderFields(key, config, meta) {
       <div class="field-row">
         <label class="checkbox-inline">
           <input type="checkbox" class="provider-field" data-provider="gemini" data-field="youtube_enabled"
-                 ${config.youtube_enabled ? 'checked' : ''}> Enable YouTube URL extraction
+                 ${config.youtube_enabled ? 'checked' : ''}> Enable YouTube videos
         </label>
-        <small class="field-hint">Include public videos with sound from links in new chat messages.</small>
+        <small class="field-hint">Include public videos from typed links. Add watch_youtube_url to a toolset to let Gemini choose videos too.</small>
       </div>
       <div class="field-row">
-        <label for="gemini-video-limit">Number of URLs per turn to extract</label>
+        <label for="gemini-video-limit">Maximum videos per turn, including tool calls</label>
         <input id="gemini-video-limit" class="provider-field" type="number" min="1" max="10" step="1" required
                data-provider="gemini" data-field="youtube_max_urls" value="${attr(config.youtube_max_urls ?? 10)}"
                ${config.youtube_enabled ? '' : 'disabled'}>
       </div>
-      <small class="field-hint" style="grid-column:1/-1">Google stores Gemini interactions, including text-only requests, under its retention policy. Sapphire stops reusing each interaction chain when the turn ends. This does not delete it from Google.</small>
+      <div class="field-row">
+        <label for="gemini-idle">Chat inactivity timeout (minutes)</label>
+        <input id="gemini-idle" class="provider-field" type="number" min="0" max="1440" step="1" required
+               data-provider="gemini" data-field="interaction_idle_minutes" value="${attr(config.interaction_idle_minutes ?? 30)}">
+        <small class="field-hint">Text and voice messages restart the clock for that chat. Use 0 for single-turn interactions. Restarting Sapphire clears the local IDs.</small>
+      </div>
+      <small class="field-hint" style="grid-column:1/-1">Google stores Gemini chat interactions, including text-only requests, under its retention policy. Local expiry does not delete them from Google.</small>
     `);
   }
   return fields.join('');

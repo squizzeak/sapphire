@@ -859,6 +859,9 @@ async def update_llm_provider(provider_key: str, request: Request, _=Depends(req
     data = await request.json()
 
     if provider_key == 'gemini':
+        minutes = data.get('interaction_idle_minutes', 30)
+        if type(minutes) is not int or not 0 <= minutes <= 1440:
+            raise HTTPException(400, "Gemini idle timeout must be 0 to 1440 whole minutes")
         limit = data.get('youtube_max_urls', 10)
         if type(limit) is not int or not 1 <= limit <= 10:
             raise HTTPException(400, "YouTube URL limit must be an integer from 1 to 10")

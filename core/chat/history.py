@@ -350,6 +350,8 @@ def _forget_fit(chat_name):
     try:
         from core.chat import budget
         budget.forget(chat_name)
+        from core.chat.llm_providers import gemini_session
+        gemini_session.forget(chat_name)
     except Exception:
         pass
 
@@ -5736,6 +5738,7 @@ class ChatSessionManager:
             except Exception:
                 pass  # Table may not exist yet
 
+        _forget_fit(eff_name)
         publish(Events.CHAT_CLEARED, {"chat_name": eff_name})
         try:
             from core.hooks import hook_runner, HookEvent
@@ -6395,6 +6398,7 @@ class ChatSessionManager:
         tab's origin, which event-bus.js drops as its own echo — that tab
         already swapped its one bubble (edit wave 2026-09-10)."""
         from core.request_context import session_origin
+        _forget_fit(self._effective_chat_name())
         publish(Events.MESSAGE_ADDED, {"role": role, "edited": True,
                                         "chat_name": self._effective_chat_name(),
                                         "origin": session_origin.get()})

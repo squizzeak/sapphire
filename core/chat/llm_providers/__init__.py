@@ -330,7 +330,9 @@ class ProviderRegistry(_BaseRegistry):
         }
 
         if provider_type == 'gemini':
-            llm_config.update(youtube_enabled=config.get('youtube_enabled', False),
+            llm_config.update(connection_key=provider_key,
+                              interaction_idle_minutes=config.get('interaction_idle_minutes', 30),
+                              youtube_enabled=config.get('youtube_enabled', False),
                               youtube_max_urls=config.get('youtube_max_urls', 10),
                               reasoning_summary=config.get('reasoning_summary'))
         try:

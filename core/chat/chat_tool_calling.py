@@ -7,6 +7,7 @@ import uuid
 from typing import Dict, Any, Optional, List
 
 from .llm_providers import LLMResponse
+from .llm_providers.gemini import GeminiProvider, WATCH
 from .llm_providers.base import BaseProvider, LENGTH_FINISH
 
 logger = logging.getLogger(__name__)
@@ -539,7 +540,14 @@ class ToolCallingEngine:
                 continue
 
             try:
-                function_result, tool_ok = self.function_manager.execute_function(function_name, function_args, scopes=scopes, allowed_tools=allowed_tools, executor_snapshot=executor_snapshot, with_success=True)
+                executors = executor_snapshot
+                if function_name == WATCH and isinstance(provider, GeminiProvider):
+                    if executors is None:
+                        executors = self.function_manager.snapshot_executors()
+                    executors = provider.watch_executor(tool_call["id"], executors)
+                function_result, tool_ok = self.function_manager.execute_function(
+                    function_name, function_args, scopes=scopes, allowed_tools=allowed_tools,
+                    executor_snapshot=executors, with_success=True)
             except Exception as tool_error:
                 logger.error(f"Tool execution failed for {function_name}: {log_safe.err(tool_error)}", exc_info=log_safe.exc(tool_error))
                 function_result, tool_ok = f"Tool '{function_name}' failed: {str(tool_error)}", False
