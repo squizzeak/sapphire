@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass
 
 from core import acting, idle, token_perms
+from core.chat.budget import HistoryHold
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +22,8 @@ class _Saved:
     last_person: float
     scope: bytes
     history: bytes
+    rows: int
+    hold: HistoryHold | None
     timer: threading.Timer
 
 
@@ -53,6 +56,7 @@ class ChatTurn:
         self.key = acting.key(chat, 'Gemini chat continuation')
         previous = _take(self.key)
         self.previous = None
+        self.hold = None
         self.deadline = 0
         minutes = provider.config.get('interaction_idle_minutes', 30)
         if (not eligible or not chat or settings.get('private_chat') or
@@ -66,6 +70,9 @@ class ChatTurn:
         now = time.monotonic()
         if previous and previous.scope == self.scope and now < previous.last_person + 60 * minutes:
             self.previous = previous
+            self.hold = previous.hold
+        elif previous:
+            logger.info("Gemini rebuilding chat context: scope changed or idle limit reached")
         if idle.is_person(source) and token_perms.caller_id() is None:
             self.last_person = now
         elif self.previous:
@@ -89,8 +96,17 @@ class ChatTurn:
         local = [m for m in original if m.get('role') != 'system' and m is not live]
         self.length = len(local)
         self.digest = fingerprint(local)
-        if self.previous and time.monotonic() < self.deadline and self.previous.history == fingerprint(self.fitted):
-            return self.previous.interaction, messages[at:]
+        previous = self.previous
+        if previous and time.monotonic() < self.deadline:
+            # A background task can append a completed exchange between
+            # user turns. Deliver it once as ordinary history, never as
+            # native tool calls, and still verify the entire saved prefix.
+            extra = self.fitted[previous.rows:]
+            if (previous.history == fingerprint(self.fitted[:previous.rows])
+                    and (not extra or (extra[0].get('role') == 'user'
+                                      and extra[-1].get('role') == 'assistant'))):
+                return previous.interaction, extra + messages[at:]
+            logger.info("Gemini rebuilding chat context: visible history changed")
         return None
 
     def save(self, interaction, session):
@@ -109,7 +125,8 @@ class ChatTurn:
                 or rows[self.length].get('role') != 'user'
                 or rows[-1].get('role') != 'assistant'):
             return
-        digest = fingerprint(self.fitted + rows[self.length:])
+        visible = self.fitted + rows[self.length:]
+        digest = fingerprint(visible)
         delay = self.deadline - time.monotonic()
         if delay <= 0:
             return
@@ -120,5 +137,6 @@ class ChatTurn:
             old = _saved.get(key)
             if old:
                 old.timer.cancel()
-            _saved[key] = _Saved(interaction, self.last_person, self.scope, digest, timer)
+            _saved[key] = _Saved(interaction, self.last_person, self.scope, digest,
+                                 len(visible), self.hold, timer)
             timer.start()

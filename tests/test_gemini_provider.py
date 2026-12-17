@@ -143,6 +143,62 @@ def test_rolling_window_only_user_activity_renews(clock):
     assert send(rows)[0]["previous_interaction_id"] == "turn-6"
 
 
+@pytest.mark.parametrize("delay", [10, 1799, 1800])
+def test_long_chat_keeps_the_same_visible_history_until_idle(monkeypatch, clock, delay):
+    import config
+    from core.chat import budget
+    monkeypatch.setattr(config, "CONTEXT_LIMIT", 5000)
+    monkeypatch.setattr(budget, "count_tokens", len)
+    budget.forget("chat")
+    p = provider()
+    history = [m for i in range(24) for m in (user(str(i) + "x" * 240), assistant())]
+
+    def fit(turn, rows):
+        live = user("next")
+        original = rows + [live]
+        result = budget.fit(original, TOOLS, p, "gemini", p.model, 512,
+                            chat="chat", live=live, expiry=lambda name: {"after": 1},
+                            hold=turn.hold)
+        turn.hold = result.history_hold()
+        p.begin_chat(turn, result.messages, live, original)
+        return result
+
+    first = sessions.ChatTurn("chat", p, p.model, {}, TOOLS, "web")
+    initial = fit(first, history)
+    assert initial.out_of_view > 0
+    wire(p, reply("after-tools"))
+    p.chat_completion(initial.messages, TOOLS)
+    rows = history + [user("next"), {"role": "assistant", "content": "", "tool_calls": [
+        {"id": "t", "function": {"name": "search", "arguments": "{}"}}]},
+        {"role": "tool", "name": "search", "tool_call_id": "t", "content": "x" * 300}, assistant()]
+    finish(p, first, rows)
+    clock.seconds += delay
+    budget._sent[budget._k("chat")]["at"] -= delay
+    turn = sessions.ChatTurn("chat", p, p.model, {}, TOOLS, "web")
+    followup = fit(turn, rows)
+    body = p._request(followup.messages, TOOLS, {}, False)
+    assert followup.out_of_view == initial.out_of_view
+    if delay == 1800:
+        assert "previous_interaction_id" not in body
+        assert followup.stubbed == 1
+    else:
+        assert body.get("previous_interaction_id") == "after-tools"
+        assert body["input"] == [{"type": "user_input", "content": [{"type": "text", "text": "next"}]}]
+    budget.forget("chat")
+
+
+def test_intervening_background_exchange_goes_once_as_history():
+    _, rows = send()
+    rows += [user("scheduled check"), {"role": "assistant", "content": "new observation"}]
+    body, rows = send(rows)
+    assert body["previous_interaction_id"] == "turn-0"
+    assert [step["content"][0]["text"] for step in body["input"]] == [
+        "scheduled check", "new observation", "next"]
+    body, _ = send(rows)
+    assert body["previous_interaction_id"] == "turn-4"
+    assert len(body["input"]) == 1
+
+
 @pytest.mark.parametrize("change", ["edit", "private", "model", "account", "chat", "permissions",
                                     "clear", "regen", "disabled", "tools", "expired"])
 def test_incompatible_state_rebuilds(change):

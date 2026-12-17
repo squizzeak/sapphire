@@ -1167,7 +1167,8 @@ class StreamingChat:
                 f = budget.fit(messages, tools, provider, provider_key, effective_model,
                                gen_params.get('max_tokens'), chat=chat_name, live=_live, expiry=_expiry,
                                label=_label if isinstance(_label, str) else None,
-                               tail=[_ghost] if _ghost else None)
+                               tail=[_ghost] if _ghost else None,
+                               hold=gemini_turn.hold if gemini_turn else None)
                 gp = gen_params if f.max_tokens == gen_params.get('max_tokens') else {**gen_params, 'max_tokens': f.max_tokens}
                 return f, gp
             _fit, _ctx_retried = None, False
@@ -1220,6 +1221,9 @@ class StreamingChat:
                 try:
                     _fit, _gp = _fitted(enabled_tools)
                     if gemini_turn and iteration == 0:
+                        # Only the first request sends history. Tool rounds
+                        # continue that same interaction with results alone.
+                        gemini_turn.hold = _fit.history_hold()
                         provider.begin_chat(gemini_turn, _fit.messages, _live, messages)
                     logger.info(f"[STREAM] Creating provider stream [{provider.provider_name}] (effective_model={effective_model})")
                     self.current_stream = provider.chat_completion_stream(

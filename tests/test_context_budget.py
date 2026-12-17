@@ -633,6 +633,15 @@ def test_a_warm_but_full_chat_lets_the_waiting_stubs_go_first():
     assert f.stubbed == 11 and f.out_of_view == 0                  # stubs, not a cut
 
 
+def test_stored_interaction_yields_to_real_context_pressure():
+    rule = expiry_of({'browser_act': VIEW})
+    msgs, live = browsing(12, size=600)
+    f = budget.fit(msgs, None, Prov(6000), 'k', 'm', 1024, chat='c', live=live,
+                   expiry=rule, hold=budget.HistoryHold(6000, 0, frozenset()))
+    assert f.stubbed == 11
+    assert f.estimate + f.reserve <= f.window
+
+
 def test_another_chat_on_a_local_model_cools_this_one():
     budget._record('a', ('k', 'm'), set())
     assert budget._warm('a', ('k', 'm'), Prov(None), 'patches')
