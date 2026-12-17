@@ -332,6 +332,116 @@ def test_missing_previous_rebuilds_once_without_replaying_tools(error):
     assert "previous_interaction_id" not in bodies[1] and len(bodies[1]["input"]) == 3
 
 
+def sse(*events):
+    return httpx.Response(200, text="".join(f"data: {json.dumps(e)}\n\n" for e in events))
+
+
+@pytest.mark.parametrize("shape", ["stream", "failed", "final", "blocking", "http", "json-on-stream"])
+def test_upstream_failure_survives_in_chat_without_echoing_request(shape):
+    from core.chat.llm_errors import history_row
+    p = provider(api_key="private-key")
+    error = {"code": "gateway_timeout", "message": "Deadline expired before operation could complete. "
+             "private-key v1_secret-id private transcript https://example.invalid/?key=secret"}
+    failed = {"id": "v1_secret-id", "status": "failed", "errors": [error]}
+    response = {
+        "stream": sse({"event_type": "interaction.created", "interaction": {"id": failed["id"]}},
+                      {"event_type": "error", "error": error}),
+        "failed": sse({"event_type": "interaction.failed", "interaction": failed}),
+        "final": sse({"event_type": "interaction.completed", "interaction": failed}),
+        "blocking": httpx.Response(200, json=failed),
+        "json-on-stream": httpx.Response(200, json={"error": error}),
+        "http": httpx.Response(504, json={"error": {**error, "status": "DEADLINE_EXCEEDED"}}),
+    }[shape]
+    bodies = wire(p, response)
+    with pytest.raises(GeminiError) as caught:
+        if shape == "blocking":
+            p.chat_completion([user("private transcript")])
+        else:
+            list(p.chat_completion_stream([user("private transcript")]))
+    text, meta = history_row(caught.value, "gemini")
+    assert "gateway_timeout" in text and "Deadline expired" in text
+    if shape == "http":
+        assert "504" in text and "DEADLINE_EXCEEDED" in text
+    for secret in ("private-key", "secret-id", "private transcript", "example.invalid", "key=secret"):
+        assert secret not in str(caught.value) + text + str(meta)
+    assert len(bodies) == 1 and not p._completed
+
+
+def test_stream_rejection_rebuilds_once_with_audio_and_publishes_successor(caplog):
+    _, rows = send()
+    p = provider()
+    turn, messages = begin(p, rows, "conversation")
+    messages[-1]["_gemini_audio"] = True
+    p.microphone = {"type": "audio", "data": "fake-wave"}
+    def rebuild():
+        return budget.fit(messages, chat="chat", live=messages[-1], limit=turn.fresh_limit,
+                          fresh=True), {}
+    p.begin_chat(turn, messages, messages[-1], messages, rebuild=rebuild)
+    error = {"code": "not_found", "message": "Previous interaction turn-0 expired"}
+    bodies = wire(p, sse({"event_type": "error", "error": error}), reply("recovered"))
+    events = list(p.chat_completion_stream(messages[-1:]))
+    assert [e["type"] for e in events] == ["thinking", "content", "done"]
+    assert "not_found" in caplog.text and "turn-0" not in caplog.text
+    assert len(bodies) == 2 and bodies[0]["previous_interaction_id"] == "turn-0"
+    assert "previous_interaction_id" not in bodies[1] and len(bodies[1]["input"]) == 3
+    assert json.dumps(bodies[1]).count("fake-wave") == 1
+    assert not budget.meter("chat", 0)["stored"]
+    finish(p, turn, rows + [user("caption"), assistant()])
+    assert send(rows + [user("caption"), assistant()])[0]["previous_interaction_id"] == "recovered"
+
+
+@pytest.mark.parametrize("first", [
+    {"event_type": "step.delta", "delta": {"type": "text", "text": "partial"}},
+    {"event_type": "step.start", "step": call("pending")},
+    {"event_type": "step.delta", "delta": {"type": "thought_summary", "content": {"text": "partial"}}},
+])
+def test_stream_rejection_after_output_never_replays(first):
+    _, rows = send()
+    p = provider()
+    turn, messages = begin(p, rows)
+    p.begin_chat(turn, messages, messages[-1], messages, rebuild=lambda: pytest.fail("replay"))
+    error = {"code": "invalid_request", "message": "Previous interaction not found"}
+    bodies = wire(p, sse(first, {"event_type": "error", "error": error}))
+    with pytest.raises(GeminiError, match="invalid_request"):
+        list(p.chat_completion_stream(messages))
+    assert len(bodies) == 1 and not sessions._saved
+
+
+@pytest.mark.parametrize("code,message", [
+    ("gateway_timeout", "Deadline expired before operation could complete."),
+    ("invalid_request", "The previous_interaction_id field conflicts with another option."),
+    ("permission_denied", "Previous interaction not found or inaccessible."),
+    ("resource_exhausted", "Input token count exceeded the project's per-minute quota."),
+    ("not_found", "Interaction model not found."),
+    ("invalid_request", "Input token count exceeded the project quota."),
+])
+def test_explicit_sse_error_never_replays_ambiguous_failure(code, message):
+    _, rows = send()
+    p = provider()
+    turn, messages = begin(p, rows)
+    p.begin_chat(turn, messages, messages[-1], messages, rebuild=lambda: pytest.fail("replay"))
+    event = json.dumps({"code": code, "message": message})
+    bodies = wire(p, httpx.Response(200, text=f"event: error\ndata: {event}\n\n"))
+    with pytest.raises(GeminiError) as caught:
+        list(p.chat_completion_stream(messages))
+    assert code in str(caught.value) and message in str(caught.value)
+    assert len(bodies) == 1 and not sessions._saved
+
+
+def test_nested_error_scrubs_untrusted_details_and_never_dumps_media():
+    p = provider(extra_headers={"X-Private": "header-value"})
+    data = {"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": "Bad argument",
+                      "details": [{"reason": "BAD_FIELD", "metadata": {"raw": "do-not-show"},
+                                   "fieldViolations": [{"description": "Invalid field header-value "
+                                                        "Bearer abcdefghijkl\n" + "x" * 4096}]}]}}
+    wire(p, httpx.Response(400, json=data))
+    with pytest.raises(GeminiError) as caught:
+        p.chat_completion([user("hello")])
+    text = str(caught.value)
+    assert all(word in text for word in ("INVALID_ARGUMENT", "Bad argument", "BAD_FIELD", "Invalid field"))
+    assert not any(word in text for word in ("header-value", "abcdefgh", "\n", "do-not-show", "xxxx"))
+
+
 def test_voice_continues_text_and_scopes_ghost():
     _, rows = send()
     p = provider()

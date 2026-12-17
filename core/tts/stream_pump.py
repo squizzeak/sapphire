@@ -436,6 +436,7 @@ class StreamingTTSPump:
         # flush_and_close emits a single SSE `notice` if any present, so
         # the user sees "lost audio for N chunk(s)" instead of silent gap.
         self._dropped_chunks: list = []
+        self._cloud_error = None
         # disabled=True: the pump's owner voices the final text itself (the
         # blocking chat() consumer speaks the returned blob via tts.speak).
         # Same state as a plugin tts_stream_start skip: push() no-ops,
@@ -716,7 +717,7 @@ class StreamingTTSPump:
         # is shared across users worldwide; Sapphire often emits non-English
         # characters that English-only voices can't render. Text itself is
         # always delivered — only the audio for those chunks is missing.
-        if self._dropped_chunks and not interrupted:
+        if (self._dropped_chunks or self._cloud_error) and not interrupted:
             n = len(self._dropped_chunks)
             chunk_word = "chunk" if n == 1 else "chunks"
             yield {
@@ -724,6 +725,7 @@ class StreamingTTSPump:
                 "severity": "warning",
                 "message": (
                     "Cloud speech could not render the full reply. The text is still in chat."
+                    + (f" {self._cloud_error}" if self._cloud_error else "")
                     if self._cloud_override else
                     # a timeout is the engine falling behind, never the words: the old
                     # wording sent a slow GPU hunting for odd characters (2026-11-04)
@@ -999,6 +1001,11 @@ class StreamingTTSPump:
             try:
                 _run(voice)
             except Exception as e:
+                if self._cloud_override and not self._cloud_error:
+                    # Only the provider's sanitized diagnostic may reach the browser.
+                    from core.chat.llm_providers.gemini import GeminiError
+                    if isinstance(e, GeminiError):
+                        self._cloud_error = str(e)
                 logger.warning(
                     f"[TTS-STREAM] chunk {chunk_index} voice '{voice}' synth failed: {e!r}"
                 )

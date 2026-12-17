@@ -10,7 +10,7 @@ from core.ui_markers import stage_cards, for_browser
 from core import think as _think
 from .llm_providers import GeminiProvider, LLMResponse, get_generation_params
 from .llm_providers.base import LENGTH_FINISH
-from .llm_providers.gemini import WATCH, filter_video_tool
+from .llm_providers.gemini import GeminiError, WATCH, filter_video_tool
 from .llm_providers.gemini_session import ChatTurn
 from .llm_errors import explain_block, explain_finish, is_context_error
 from . import budget
@@ -1352,7 +1352,9 @@ class StreamingChat:
                     # same messages, no error row in history, no spoken apology.
                     _en = type(e).__name__.lower()
                     _timeoutish = "timeout" in _en or "timed out" in str(e).lower()
-                    if (_timeoutish and chunk_count == 0 and not self.cancel_flag
+                    # Gemini handles rejected continuations itself. Never let
+                    # free-form upstream diagnostics trigger a second send.
+                    if (not isinstance(e, GeminiError) and _timeoutish and chunk_count == 0 and not self.cancel_flag
                             and int(getattr(self, "timeout_retry", 0) or 0) > 0):
                         self.timeout_retry = int(self.timeout_retry) - 1
                         logger.warning("[STREAMING] first-token timeout — silent retry with a fresh stream")
@@ -1366,7 +1368,8 @@ class StreamingChat:
                         continue    # burns one tool-iteration slot; messages unchanged
                     # The server says it's too long though we counted it in: count
                     # this model heavier and fit again, once (budget.tighten).
-                    if (is_context_error(e) and chunk_count == 0 and not _ctx_retried and not self.cancel_flag
+                    if (not isinstance(e, GeminiError)
+                            and is_context_error(e) and chunk_count == 0 and not _ctx_retried and not self.cancel_flag
                             and _fit is not None and _fit.window):     # no window = nothing to fit tighter into
                         _ctx_retried = True
                         self._cleanup_stream()

@@ -496,7 +496,7 @@ class ConversationDriver:
                         elif self.neon_chat and et == "notice":
                             sink.notice(event.get("message") or "Check the chat for details.")
                         elif self.neon_chat and et == "final" and event.get("error"):
-                            sink.notice("Gemini voice failed. Check the chat and its Neon model selection.")
+                            sink.notice("Gemini voice failed. See the error in chat.")
                         elif et == "error":
                             # chat_stream signals some faults as yielded events, not
                             # raises (e.g. private-prompt block). Surface them like
@@ -523,7 +523,9 @@ class ConversationDriver:
         except Exception as e:
             logger.error(f"[CONV] streaming turn failed: {e}")
             if self.neon_chat and self._sink:
-                self._sink.notice("Gemini voice failed. Check the chat and its Neon model selection.")
+                from core.chat.llm_providers.gemini import GeminiError
+                self._sink.notice(str(e) if isinstance(e, GeminiError)
+                                  else "Gemini voice failed. See the error in chat.")
             # Spoken failure cue: a dead provider must not read as a hung line.
             # Surfaces that wired cues (phone) play a canned "sorry, I glitched"
             # — pre-synthesized, so it works even when TTS is the thing that died.

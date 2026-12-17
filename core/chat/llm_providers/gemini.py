@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
+from core.redact import scrub
 from .base import BaseProvider, LLMResponse, ToolCall
 from .openai_compat import _shared_http_client
 
@@ -134,46 +135,138 @@ def _invalid_key(reason):
     return any(marker in reason for marker in ("api key not valid", "api_key_invalid", "invalid api key"))
 
 
-def _error(status, detail, video=False):
-    # Never include request bodies, provider IDs or returned media in exceptions.
-    reason = str(detail).lower()
+class _RejectedContext(GeminiError):
+    """An explicit refusal of a stored prefix before any output."""
+
+
+def _request_values(value):
+    """Collect echoes to redact only on failure. Never serialize a request."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key in ("text", "data", "system_instruction", "previous_interaction_id", "call_id"):
+                if isinstance(item, str) and 4 <= len(item) <= 4096:
+                    yield item
+            elif isinstance(item, (dict, list)):
+                yield from _request_values(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _request_values(item)
+
+
+def _safe_detail(text, secrets, body):
+    # Provider text can quote secrets, request fields or entire media blobs.
+    clean = scrub(text, (*secrets, *_request_values(body)))
+    clean = re.sub(r"(?i)https?://\S+|\bv1_[\w.-]+|\bAIza[\w-]{30,}|[A-Za-z0-9+/=_-]{48,}",
+                   "[redacted]", clean)
+    clean = re.sub(r'(?i)\b(?:x-goog-api-key|api[_ -]?key|authorization|previous_interaction_id|'
+                   r'interaction_id|password|signature|token)["\x27]?\s*[:=]\s*\S+', "[redacted]", clean)
+    clean = re.sub(r'(?i)\b(?:input|prompt|text|transcript|audio|image|arguments|system_instruction|data)'
+                   r'["\x27]?\s*[:=].*', '[request omitted]', clean, flags=re.S)
+    clean = " ".join("".join(c if c.isprintable() else " " for c in clean).split())
+    return clean[:1000] + ("…" if len(clean) > 1000 else "")
+
+
+def _error_fields(detail):
+    """Extract diagnostics only. Never stringify the response, metadata or request."""
+    if isinstance(detail, bytes):
+        try:
+            payload = json.loads(detail)
+        except (ValueError, UnicodeError):
+            raw = detail.decode("utf-8", "replace").strip()
+            if raw and not raw.startswith(("{", "[", "<")):
+                yield raw
+        else:
+            yield from _error_fields(payload)
+    elif isinstance(detail, list):
+        for entry in detail:
+            yield from _error_fields(entry)
+    elif isinstance(detail, dict):
+        for key in ("code", "status", "reason", "message", "description"):
+            value = detail.get(key)
+            if isinstance(value, (int, str)) and value:
+                yield str(value)
+        for key in ("error", "errors", "details", "fieldViolations"):
+            yield from _error_fields(detail.get(key))
+    elif isinstance(detail, str):
+        yield detail
+
+
+def _error(status, detail, video=False, *, secrets=(), body=None, before_output=True):
+    """Keep the native code and message separate from our recovery policy."""
+    fields = dict.fromkeys(field for field in _error_fields(detail) if field != str(status))
+    reason = " ".join(fields).lower()
+    diagnostic = _safe_detail(" · ".join(fields), secrets, body)
+    code = status if type(status) is int or status in ("cancelled", "error") else "failed"
+    error_type = GeminiError
+    over_limit = re.search(r"too many tokens|(?:context (?:length|window)|input token count|"
+                           r"maximum number of tokens).{0,100}(?:exceed|too (?:large|long)|overflow)|"
+                           r"exceed.{0,80}(?:context (?:length|window)|maximum number of tokens)", reason)
+    # Ignore unrelated failures such as "interaction model not found".
+    prior = (body or {}).get("previous_interaction_id")
+    reference = reason.replace(prior.lower(), " ") if prior else reason
+    missing = re.search(r"\binteraction(?:[ _]id)?[\s:'\"=]*(?:(?:is|has|was) )?"
+                        r"(?:not found|expired|does not exist|deleted)|invalid previous[ _]interaction"
+                        r"|previous_interaction_id[\s:'\"=]+(?:not found|expired|invalid)", reference)
     if status == 401 or _invalid_key(reason):
         hint = "Check the Gemini API key in Settings › LLM."
-    elif any(word in reason for word in ("context length", "context window", "token limit",
-                                        "too many tokens", "input token count", "maximum number of tokens")):
-        hint = "Input exceeds the model context. Shorten the conversation or send fewer clips."
+    elif status == "cancelled":
+        hint = "Gemini cancelled the interaction."
+    elif status == 429 or any(word in reason for word in ("resource_exhausted", "quota", "rate limit")):
+        hint = "Check project quota or rate limits."
     elif video and status in (403, 404):
         hint = ("Gemini could not access the video request. Check that every YouTube link "
                 "is public and available. If plain text also fails, check model and project access.")
+    elif status == 403 or "permission_denied" in reason or "permission denied" in reason:
+        hint = "Check the API key, model access and project billing."
+    elif over_limit or missing:
+        if before_output and status in (400, 404, 410, 413, "failed", "error"):
+            error_type = _RejectedContext
+        hint = ("Input exceeds the model context. Shorten the conversation or send fewer clips."
+                if over_limit else "Gemini could not use the previous interaction.")
     elif "model" in reason and ("not supported" in reason or "not found" in reason):
         hint = "This model may not support Interactions. Check the Gemini model and endpoint in Settings › LLM."
-    elif status == 403:
-        hint = "Check the API key, model access and project billing."
-    elif status == 429:
-        hint = "Check project quota or rate limits."
     elif status == 404:
         hint = "Check the model, Interactions endpoint and continuation availability."
     elif video or "youtube" in reason:
         hint = "Video request failed. Check public access, video length and model support."
     else:
-        hint = "Check the Interactions endpoint, model, tool declarations and generation settings."
-    code = status if isinstance(status, int) else "failed"
-    return GeminiError(f"Gemini Interactions ({code}): {hint}")
+        hint = "" if diagnostic else "Gemini supplied no readable error details."
+    return error_type(f"Gemini Interactions ({code}): {diagnostic} {hint}".strip())
+
+
+def _event_error(event, **kwargs):
+    interaction = event.get("interaction") or {}
+    status = "cancelled" if event.get("event_type") == "interaction.cancelled" else interaction.get("status")
+    detail = (event.get("error") or event.get("errors") or interaction.get("error")
+              or interaction.get("errors") or interaction or event)
+    return _error(status or "failed", detail, **kwargs)
 
 
 def _events(response, streaming):
     """Use one step consumer for both complete objects and SSE."""
-    if not streaming:
+    if not streaming or response.headers.get("content-type", "").startswith("application/json"):
         interaction = json.loads(response.read())
+        if not isinstance(interaction, dict):
+            raise GeminiError("Gemini returned an invalid interaction object.")
         for index, step in enumerate(interaction.get("steps", [])):
             yield {"event_type": "step.start", "index": index, "step": step}
         yield {"event_type": "interaction.completed", "interaction": interaction}
         return
+    kind = None
     for line in response.iter_lines():
+        if line.startswith("event:"):
+            kind = line[6:].strip()
+        elif not line:
+            kind = None
         if line.startswith("data:"):
             data = line[5:].strip()
             if data and data != "[DONE]":
-                yield json.loads(data)
+                event = json.loads(data)
+                if not isinstance(event, dict):
+                    raise GeminiError("Gemini returned an invalid stream event.")
+                if "event_type" not in event:
+                    event["event_type"] = kind or ("error" if "error" in event or "errors" in event else None)
+                yield event
 
 
 WATCH = "watch_youtube_url"
@@ -399,48 +492,55 @@ class GeminiProvider(BaseProvider):
             self._resume = None
         if resuming:
             logger.info("Gemini continuing a stored chat interaction")
+        headers = self._headers()
         try:
-            with self._client.stream("POST", self.root + "/interactions", headers=self._headers(),
+            with self._client.stream("POST", self.root + "/interactions", headers=headers,
                                      json=body, timeout=self.request_timeout, follow_redirects=False) as r:
                 if not r.is_success:
-                    detail = r.read()[:4096]
-                    # Only an explicit rejection of a prior *chat* ID is safe
-                    # to retry. Tool continuations never replay completed work.
-                    if (resuming and r.status_code in (400, 404, 410, 413) and
-                            re.search(rb"previous.interaction|interaction.{0,100}(?:not found|expired)|context (?:length|window)|input token count|too many tokens", detail, re.I)):
-                        logger.info("Gemini rejected the stored context, rebuilding from local history")
-                        if rebuild:
-                            fitted, params = rebuild()
-                            messages = fitted.messages
-                        yield from self._run(messages, tools, params, stream)
-                        return
-                    raise _error(r.status_code, detail, video)
-                yield from self._consume(_events(r, stream), video)
+                    raise _error(r.status_code, r.read(), video, secrets=headers.values(), body=body)
+                yield from self._consume(_events(r, stream), video, body=body, secrets=headers.values())
         except (httpx.HTTPError, json.JSONDecodeError, GeminiError) as exc:
+            # An HTTP 200 can still reject the prefix in the event stream.
+            # Only retry an explicitly refused chat ID, never a tool result.
+            if isinstance(exc, _RejectedContext) and resuming and not continuing and rebuild:
+                from core import log_safe
+                logger.warning("Gemini rejected the stored context, rebuilding once. %s", log_safe.err(exc))
+                fitted, params = rebuild()
+                yield from self._run(fitted.messages, tools, params, stream)
+                return
             self.end_turn()
+            if not isinstance(exc, GeminiError):
+                cause = "Invalid JSON response" if isinstance(exc, json.JSONDecodeError) else type(exc).__name__
+                exc = GeminiError(f"Gemini Interactions request failed ({cause}).")
             if continuing:
                 raise GeminiError("Gemini tool continuation failed. Completed actions were not retried. "
-                                  + (str(exc) if isinstance(exc, GeminiError) else "")) from None
-            if isinstance(exc, GeminiError):
-                raise
-            raise GeminiError("Gemini Interactions request failed. Check endpoint and connectivity.") from None
+                                  + str(exc)) from None
+            raise exc from None
 
-    def _consume(self, events, video):
+    def _consume(self, events, video, *, body=None, secrets=()):
         calls = {}
         fragments = {}
         texts, summaries = [], []
         interaction_id = None
         final = None
+
+        def failure(event):
+            return _event_error(event, video=video, body=body, secrets=(*secrets, interaction_id),
+                                before_output=not (calls or fragments or texts or summaries))
+
         for event in events:
             kind = event.get("event_type")
             index = event.get("index")
             interaction = event.get("interaction") or {}
             interaction_id = interaction.get("id") or interaction_id
+            if (kind in ("error", "interaction.failed", "interaction.cancelled")
+                    or interaction.get("error") or interaction.get("errors")):
+                raise failure(event)
             if kind == "interaction.completed":
+                if interaction.get("status") not in ("completed", "requires_action", "incomplete"):
+                    raise failure(event)
                 final = interaction
                 break
-            if kind in ("error", "interaction.failed", "interaction.cancelled"):
-                raise _error("failed", event.get("error"), video)
             if kind == "step.start":
                 step = event["step"]
                 if step["type"] == "function_call":
@@ -471,8 +571,6 @@ class GeminiProvider(BaseProvider):
         if final is None:
             raise GeminiError("Gemini closed the stream before completion.")
         status = final.get("status")
-        if status not in ("completed", "requires_action", "incomplete"):
-            raise _error(status, final.get("error"), video)
         if status == "requires_action" and not calls:
             raise GeminiError("Gemini requested an unsupported action.")
         if calls and (not interaction_id or status == "incomplete"):

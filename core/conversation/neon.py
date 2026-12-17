@@ -6,7 +6,7 @@ import wave
 
 import httpx
 
-from core.chat.llm_providers.gemini import GeminiError, GeminiProvider, _error, _events
+from core.chat.llm_providers.gemini import GeminiError, GeminiProvider, _error, _event_error, _events
 
 MODEL = "gemini-4-neon"
 SPEECH_MODEL = "gemini-3.8-flash-tts"
@@ -197,15 +197,18 @@ class NeonTurn:
         pcm = bytearray()
         # One synth worker per turn. Track requests, not the many PCM segments.
         self._speech_calls.append(None)
+        interaction_id = None
         try:
             with self._client.stream("POST", self._url, headers=self._headers, json=body,
                                      timeout=30, follow_redirects=False) as r:
                 if not r.is_success:
-                    raise _error(r.status_code, r.read()[:4096])
+                    raise _error(r.status_code, r.read(), secrets=self._headers.values(), body=body)
                 for event in _events(r, True):
                     kind = event.get("event_type")
-                    if kind == "interaction.completed" and event["interaction"].get("status") == "completed":
-                        usage = event["interaction"].get("usage") or {}
+                    interaction = event.get("interaction") or {}
+                    interaction_id = interaction.get("id") or interaction_id
+                    if kind == "interaction.completed" and interaction.get("status") == "completed":
+                        usage = interaction.get("usage") or {}
                         # This request is text-only in, audio-only out.
                         counts = usage.get("total_input_tokens"), usage.get("total_output_tokens")
                         if all(type(n) is int and n >= 0 for n in counts):
@@ -215,8 +218,8 @@ class NeonTurn:
                         if pcm:
                             yield wav_bytes(pcm, 24000)
                         return
-                    if kind in ("error", "interaction.failed", "interaction.cancelled"):
-                        break
+                    if kind in ("error", "interaction.failed", "interaction.cancelled", "interaction.completed"):
+                        raise _event_error(event, secrets=(*self._headers.values(), interaction_id), body=body)
                     if kind == "step.start" and event["step"]["type"] == "model_output":
                         parts = event["step"].get("content") or []
                     elif kind == "step.delta":
@@ -235,6 +238,6 @@ class NeonTurn:
                         if not self.whole_phrases and len(pcm) >= 12000 and not len(pcm) % 2:
                             yield wav_bytes(pcm, 24000)
                             pcm.clear()
-        except (httpx.HTTPError, ValueError, KeyError, TypeError):
-            raise GeminiError("Gemini speech response could not be read.") from None
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+            raise GeminiError(f"Gemini speech response could not be read ({type(exc).__name__}).") from None
         raise GeminiError("Gemini speech ended before completion.")

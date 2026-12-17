@@ -261,6 +261,52 @@ def test_browser_only_bypasses_transcription_by_explicit_choice(lands):
         src.close()
 
 
+@patch("core.voice_privacy.voice_lands", return_value=("test", False))
+def test_browser_hears_about_the_provider_error_without_a_settings_guess(lands):
+    system = MagicMock(conversation_mode_enabled=False, whisper_client=NullWhisperClient())
+    sm = system.llm_chat.session_manager
+    sm.get_settings_for.return_value = {"llm_primary": "gemini", "llm_model": MODEL}
+    sm.get_active_chat_name.return_value = "test"
+    system.enter_conversation_mode_external.side_effect = lambda acquire, **kw: acquire()
+    sent = []
+    src = ConversationManager(system, gate=MagicMock()).start_browser(sent.append, "test")
+    try:
+        stream = MagicMock(cancel_flag=False)
+        stream.chat_stream.side_effect = GeminiError("gateway_timeout · Deadline expired")
+        system.llm_chat.begin_stream.return_value = stream, "sid", "test"
+        with patch.object(src, "wait"):
+            src.driver._run_turn(bytes(1600))
+        assert {"type": "notice", "msg": "gateway_timeout · Deadline expired"} in sent
+    finally:
+        src.close()
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_speech_worker_surfaces_sanitized_failure_after_zero_or_more_frames(partial):
+    from core.tts.stream_pump import StreamingTTSPump
+    provider, turn = _provider(), _turn()
+    calls = []
+    def handler(request):
+        calls.append(request)
+        events = []
+        if partial:
+            events.append({"event_type": "step.delta", "delta": {"type": "audio", "mime_type": "audio/l16",
+                           "data": base64.b64encode(bytes(12000)).decode()}})
+        events.append({"event_type": "interaction.failed", "interaction": {"errors": [
+            {"code": "service_unavailable", "message": "Service unavailable. api_key=private"}]}})
+        return httpx.Response(200, text="".join(f"data: {json.dumps(e)}\n\n" for e in events))
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as provider._client:
+        turn.bind("gemini", provider, MODEL, "test", {}, {"role": "user"})
+        pump = StreamingTTSPump(MagicMock(), provider_override=turn, voice_override=turn.voice,
+                                chat_settings={"private_chat": False}, force=True)
+        events = pump.push("Give me an answer.") + list(pump.flush_and_close())
+    notices = [e["message"] for e in events if e["type"] == "notice"]
+    assert len(calls) == len(notices) == 1
+    assert "service_unavailable" in notices[0] and "private" not in notices[0]
+    assert any(e["type"] == "tts_chunk" for e in events) == partial
+
+
 def test_cloud_renderer_failure_does_not_retry_or_invoke_house_voice():
     from core.tts.stream_pump import StreamingTTSPump
     system, turn = MagicMock(), _turn()
