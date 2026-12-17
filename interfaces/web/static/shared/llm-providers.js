@@ -283,12 +283,13 @@ export function renderProviderFields(key, config, meta) {
                ${config.youtube_enabled ? '' : 'disabled'}>
       </div>
       <div class="field-row">
-        <label for="gemini-idle">Chat inactivity timeout (minutes)</label>
-        <input id="gemini-idle" class="provider-field" type="number" min="0" max="1440" step="1" required
-               data-provider="gemini" data-field="interaction_idle_minutes" value="${attr(config.interaction_idle_minutes ?? 30)}">
-        <small class="field-hint">Text and voice messages restart the clock for that chat. Use 0 for single-turn interactions. Restarting Sapphire clears the local IDs.</small>
+        <label for="gemini-multiple">Stored context multiplier</label>
+        <input id="gemini-multiple" class="provider-field" type="number" min="0" step="any" required
+               data-provider="gemini" data-field="stored_context_multiplier"
+               value="${attr(config.stored_context_multiplier ?? (config.interaction_idle_minutes === 0 ? 0 : 2))}">
+        <small class="field-hint">Set a multiplier of 1 or more. The default is twice Sapphire’s Context Limit, capped at 80% of the model window. If unknown, Sapphire’s limit applies. Use 0 for single-turn interactions.</small>
       </div>
-      <small class="field-hint" style="grid-column:1/-1">Google stores Gemini chat interactions, including text-only requests, under its retention policy. Local expiry does not delete them from Google.</small>
+      <small class="field-hint" style="grid-column:1/-1">No idle timeout. Restarting Sapphire clears local IDs. Google retains stored interactions, including text-only requests, under its own policy.</small>
     `);
   }
   return fields.join('');

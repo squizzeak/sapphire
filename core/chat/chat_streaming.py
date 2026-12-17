@@ -1148,10 +1148,8 @@ class StreamingChat:
                 gen_params['disable_thinking'] = True
                 logger.info("[CONTINUE] Disabled thinking for continue (can't replay signatures)")
 
-            # The one budgeter (core/chat/budget.py): every call below sends what
-            # fit() makes of `messages` - the real window, room for the reply,
-            # expired tool results as one line, the oldest turns out of view.
-            # `messages` itself keeps everything, so each round fits afresh.
+            # Fit local history only when sending it. Gemini continuations
+            # carry a stored interaction ID and the new input or tool results.
             _fm = self.main_chat.function_manager
 
             def _expiry(name):
@@ -1164,11 +1162,23 @@ class StreamingChat:
                 _label = None
 
             def _fitted(tools):
+                tail = [_ghost] if _ghost else None
+                if gemini_turn and provider.continuing:
+                    # No local history fit or tokenizer calibration for a
+                    # remote prefix. Tool rounds need only this turn's rows.
+                    start = next((i for i, row in enumerate(messages) if row is _live), 0)
+                    current = [m for m in messages[:start] if m.get('role') == 'system']
+                    current.extend(messages[start:])
+                    gp = gen_params
+                    if gemini_turn.output_limit:
+                        gp = {**gp, 'max_tokens': gemini_turn.output_limit}
+                    return budget.Fit(budget.with_tail(current, tail), gp.get('max_tokens')), gp
                 f = budget.fit(messages, tools, provider, provider_key, effective_model,
                                gen_params.get('max_tokens'), chat=chat_name, live=_live, expiry=_expiry,
                                label=_label if isinstance(_label, str) else None,
-                               tail=[_ghost] if _ghost else None,
-                               hold=gemini_turn.hold if gemini_turn else None)
+                               tail=tail,
+                               fresh=bool(gemini_turn and gemini_turn.enabled),
+                               limit=gemini_turn.fresh_limit if gemini_turn else None)
                 gp = gen_params if f.max_tokens == gen_params.get('max_tokens') else {**gen_params, 'max_tokens': f.max_tokens}
                 return f, gp
             _fit, _ctx_retried = None, False
@@ -1177,6 +1187,7 @@ class StreamingChat:
                 gemini_turn = ChatTurn(
                     chat_name, provider, effective_model, chat_settings, enabled_tools,
                     getattr(self, 'turn_source', None),
+                    max_tokens=gen_params.get('max_tokens'),
                     eligible=not (skip_user_message or continue_from or has_prefill
                                   or getattr(self, 'images_ephemeral', False) or self.brain))
 
@@ -1219,12 +1230,10 @@ class StreamingChat:
                 chunk_count = 0  # init BEFORE the try — the except reads it, and creation can raise
 
                 try:
-                    _fit, _gp = _fitted(enabled_tools)
                     if gemini_turn and iteration == 0:
-                        # Only the first request sends history. Tool rounds
-                        # continue that same interaction with results alone.
-                        gemini_turn.hold = _fit.history_hold()
-                        provider.begin_chat(gemini_turn, _fit.messages, _live, messages)
+                        provider.begin_chat(gemini_turn, budget.with_tail(messages, [_ghost] if _ghost else None),
+                                            _live, messages, rebuild=lambda: _fitted(enabled_tools))
+                    _fit, _gp = _fitted(enabled_tools)
                     logger.info(f"[STREAM] Creating provider stream [{provider.provider_name}] (effective_model={effective_model})")
                     self.current_stream = provider.chat_completion_stream(
                         _fit.messages,

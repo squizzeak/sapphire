@@ -607,6 +607,23 @@ def browsing(n_views, extra=0, size=300):
     return msgs + [live], live
 
 
+def test_stored_limits_allow_growth_and_keep_room_after_rebuilding():
+    assert budget.stored_limits(128000, 1000000, 2) == (128000, 256000)
+    assert budget.stored_limits(128000, 1000000, 1.5) == (128000, 192000)
+    assert budget.stored_limits(128000, 200000, 2) == (128000, 160000)
+    assert budget.stored_limits(128000, None, 2) == (102400, 128000)
+    assert budget.stored_limits(0, 1000000, 2) == (640000, 800000)
+    assert budget.stored_limits(0, None, 2) == (0, 0)
+
+
+def test_fresh_fit_reapplies_tool_expiry_even_with_a_warm_cache():
+    msgs, live = browsing(4)
+    budget._record('c', ('k', 'm'), set())
+    f = budget.fit(msgs, None, Prov(None), 'k', 'm', 1024, chat='c', live=live,
+                   expiry=expiry_of({'browser_act': VIEW}), fresh=True)
+    assert f.stubbed == 3
+
+
 def test_a_warm_cache_holds_new_stubs_until_cold():
     """Sapphire: a stub during the cache's life rewrites the cached prompt.
     New ones wait for cold (or for room)."""
@@ -631,15 +648,6 @@ def test_a_warm_but_full_chat_lets_the_waiting_stubs_go_first():
     budget._record('c', ('k', 'm'), set())
     f = budget.fit(msgs, None, Prov(6000), 'k', 'm', 1024, chat='c', live=live, expiry=rule)
     assert f.stubbed == 11 and f.out_of_view == 0                  # stubs, not a cut
-
-
-def test_stored_interaction_yields_to_real_context_pressure():
-    rule = expiry_of({'browser_act': VIEW})
-    msgs, live = browsing(12, size=600)
-    f = budget.fit(msgs, None, Prov(6000), 'k', 'm', 1024, chat='c', live=live,
-                   expiry=rule, hold=budget.HistoryHold(6000, 0, frozenset()))
-    assert f.stubbed == 11
-    assert f.estimate + f.reserve <= f.window
 
 
 def test_another_chat_on_a_local_model_cools_this_one():

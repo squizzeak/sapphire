@@ -859,9 +859,15 @@ async def update_llm_provider(provider_key: str, request: Request, _=Depends(req
     data = await request.json()
 
     if provider_key == 'gemini':
-        minutes = data.get('interaction_idle_minutes', 30)
-        if type(minutes) is not int or not 0 <= minutes <= 1440:
-            raise HTTPException(400, "Gemini idle timeout must be 0 to 1440 whole minutes")
+        # Older clients can still select turn-only mode with zero.
+        if 'interaction_idle_minutes' in data:
+            minutes = data.pop('interaction_idle_minutes')
+            if type(minutes) is not int or not 0 <= minutes <= 1440:
+                raise HTTPException(400, "Invalid legacy Gemini timeout")
+            data.setdefault('stored_context_multiplier', 0 if minutes == 0 else 2)
+        multiple = data.get('stored_context_multiplier', 2)
+        if type(multiple) not in (int, float) or not (multiple == 0 or 1 <= multiple < float("inf")):
+            raise HTTPException(400, "Stored context multiplier must be 0 or at least 1")
         limit = data.get('youtube_max_urls', 10)
         if type(limit) is not int or not 1 <= limit <= 10:
             raise HTTPException(400, "YouTube URL limit must be an integer from 1 to 10")

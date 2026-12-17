@@ -74,14 +74,6 @@ class ContextFull(Exception):
     """This turn alone is more than the model can hold: nothing was sent."""
 
 
-@dataclass(frozen=True)
-class HistoryHold:
-    """How a stored interaction saw the history, without keeping its contents."""
-    window: Optional[int]
-    out_of_view: int
-    stubs: frozenset
-
-
 @dataclass
 class Fit:
     messages: List[Dict[str, Any]]
@@ -95,10 +87,6 @@ class Fit:
     out_of_view: int = 0             # whole turns cut at the front
     stubbed: int = 0                 # tool results sent as one line
     key: tuple = field(default=())   # (provider_key, model) for learn()
-
-    def history_hold(self):
-        return HistoryHold(self.window, self.out_of_view,
-                           frozenset(_rid(m) for m in self.messages if m.get('_stub')))
 
 
 # --- counting -----------------------------------------------------------------
@@ -223,6 +211,27 @@ def server_window(provider) -> Optional[int]:
     except Exception as e:
         logger.debug(f"[CONTEXT] window probe failed: {e}")
         return None
+
+
+def stored_limits(configured, model_window, multiplier):
+    """Return (fresh history budget, rollover threshold) in tokens.
+
+    Unknown model capacity never licenses growth past a configured limit.
+    Leave space after a rebuild even if the model ceiling binds or the
+    user has disabled Sapphire's own limit.
+    """
+    ceiling = model_window * 4 // 5 if model_window else configured
+    if not ceiling or not multiplier:
+        return configured, 0
+    numerator, denominator = multiplier.as_integer_ratio()
+    rollover = min(configured * numerator // denominator, ceiling) if configured else ceiling
+    fresh = min(configured or rollover, rollover * 4 // 5)
+    return fresh, rollover
+
+
+def estimate_messages(messages, provider):
+    family = _family(provider)
+    return math.ceil(1.05 * sum(_msg_tokens(m, family) for m in messages))
 
 
 # --- tool expiry --------------------------------------------------------------
@@ -416,8 +425,7 @@ def with_tail(messages, tail):
 
 def fit(messages, tools=None, provider=None, provider_key='', model='', max_tokens=None,
         chat=None, live=None, expiry: Optional[Callable[[str], Optional[dict]]] = None,
-        limit: Optional[int] = None, label: Optional[str] = None, tail=None,
-        hold: Optional[HistoryHold] = None) -> Fit:
+        limit: Optional[int] = None, label: Optional[str] = None, tail=None, fresh=False) -> Fit:
     """What to send. `live`: this turn's first row (the person's message, or the
     task's) - it and everything after it are this turn and stay whole unless
     nothing else is left. `chat`: whose watermark. `expiry`: see _expire.
@@ -435,19 +443,14 @@ def fit(messages, tools=None, provider=None, provider_key='', model='', max_toke
     while sys_end < len(msgs) and msgs[sys_end].get('role') == 'system':
         sys_end += 1
 
-    limit, server = (int(limit) if limit else _limit()), server_window(provider)
-    window = min([n for n in (limit, server) if n] or [0]) or None
-    if hold and hold.window != window:
-        hold = None
     base = msgs
-    warm = _warm(chat, key, provider, family)
+    warm = not fresh and _warm(chat, key, provider, family)
     prev = (_sent.get(_k(chat)) or {}).get('stubs', set()) if chat else set()
-    # A stored interaction can outlive the prompt cache. As for a warm
-    # prefix, defer newly earned stubs until the visible history needs room.
-    only = hold.stubs if hold else (prev if warm else None)
-    msgs, stubbed, ids = _expire(base, _live_index(base, live, sys_end), expiry, only=only)
+    msgs, stubbed, ids = _expire(base, _live_index(base, live, sys_end), expiry, only=prev if warm else None)
     live_from = _live_index(msgs, live, sys_end)
 
+    limit, server = (int(limit) if limit else _limit()), server_window(provider)
+    window = min([n for n in (limit, server) if n] or [0]) or None
     ratio = _ratio.get(key) or (1.2 if family == 'claude' else 1.05)
     with _lock:
         ratio *= _boost.pop(key, 1.0)                    # tighten() counts for the retry, not forever
@@ -466,14 +469,7 @@ def fit(messages, tools=None, provider=None, provider_key='', model='', max_toke
     margin = int(window * 0.02) + 256
     room = window - reserve - margin                    # what the prompt may use
 
-    # A stored interaction never received the rows before its cut. Charging
-    # them here would force new stubs on every follow-up in a long chat.
-    hidden = 0
-    if hold and hold.out_of_view:
-        spans = _spans(msgs, sys_end, live_from)
-        if hold.out_of_view < len(spans):
-            hidden = sum(tk[sys_end:spans[hold.out_of_view - 1][1]])
-    if (warm or hold) and (raw - hidden) * ratio > room:
+    if warm and raw * ratio > room:                     # warm, but full: the stubs that waited go first
         msgs, stubbed, ids = _expire(base, _live_index(base, live, sys_end), expiry)
         live_from = _live_index(msgs, live, sys_end)
         tk = [_msg_tokens(m, family) for m in msgs]
@@ -482,12 +478,10 @@ def fit(messages, tools=None, provider=None, provider_key='', model='', max_toke
     spans = _spans(msgs, sys_end, live_from)
     cost = [sum(tk[s:e]) for s, e in spans]
     held, held_window = _watermark.get(_k(chat), (0, None)) if chat else (0, None)
-    if hold:
-        held, held_window = hold.out_of_view, hold.window
     held0 = held                                        # what this chat's last fit left out of view
-    if held_window != window or held >= len(spans):
+    if fresh or held_window != window or held >= len(spans):
         held = 0                                        # another window (a model switch), or turns deleted under it: start over
-    if held and raw * ratio <= CUT_TO * room and not (warm or hold):
+    if held and raw * ratio <= CUT_TO * room and not warm:
         held = 0                                        # the whole chat fits with room to spare again (and the cache is cold)
     n, now = held, raw - sum(cost[:held])
     if now * ratio > room:                              # over even past the watermark: cut down to ~65%
@@ -618,6 +612,14 @@ def _trace(chat, label, window, warm, held, n, msgs, sys_end, stubbed):
     return shape
 
 
+def record_stored(chat, used, rollover):
+    """Show provider usage while keeping the last local fit's breakdown."""
+    with _lock:
+        key = _k(chat)
+        last = _last.get(key, {'server': None, 'stubbed': 0, 'out_of_view': 0})
+        _last[key] = dict(last, used=used, rollover=rollover)
+
+
 def meter(chat, fallback_used: int) -> dict:
     """The context bar: {used, limit, percent, notch, server, out_of_view,
     stubbed, measured}. The bar spans Context Limit (Krem's vote: our setting
@@ -627,12 +629,13 @@ def meter(chat, fallback_used: int) -> dict:
     last = _last.get(_k(chat)) if chat else None
     used = last['used'] if last else int(fallback_used or 0)
     server = last.get('server') if last else None
-    limit = _limit() or server or 0
+    rollover = last.get('rollover') if last else None
+    limit = rollover or _limit() or server or 0
     pct = min(100, int(used * 100 / limit)) if limit else 0
     notch = round(server * 100 / limit, 1) if server and limit and server < limit else None
     return {'used': used, 'limit': limit, 'percent': pct, 'notch': notch, 'server': server,
             'out_of_view': last['out_of_view'] if last else 0, 'stubbed': last['stubbed'] if last else 0,
-            'measured': bool(last)}
+            'measured': bool(last), **({'stored': True} if rollover else {})}
 
 
 def _parts(msgs, tools, family) -> dict:

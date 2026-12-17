@@ -35,7 +35,8 @@ const updateContextBar = (context) => {
     }
 
     const n = v => Number(v || 0).toLocaleString();
-    const parts = [`${context.measured ? 'Sent last turn' : 'This chat'}: ${n(context.used)} of ${n(context.limit)} tokens (${context.percent}%)`];
+    const label = context.stored ? 'Stored context relative to rollover' : context.measured ? 'Sent last turn' : 'This chat';
+    const parts = [`${label}: ${n(context.used)} of ${n(context.limit)} tokens (${context.percent}%)`];
     if (context.server) parts.push(`the model holds ${n(context.server)}`);
     if (context.out_of_view) parts.push(`${context.out_of_view} oldest turn${context.out_of_view === 1 ? '' : 's'} out of her view`);
     if (context.stubbed) parts.push(`${context.stubbed} old tool result${context.stubbed === 1 ? '' : 's'} shortened`);

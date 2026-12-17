@@ -1,10 +1,13 @@
 """Gemini Interactions wire tests. No Google credentials or network needed."""
 import json
+import time
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
+import config
+from core.chat import budget
 from core.chat.llm_providers import gemini_session as sessions
 from core.chat.llm_providers.base import ToolCall
 from core.chat.llm_providers.gemini import GeminiProvider, GeminiError, WATCH, filter_video_tool
@@ -64,14 +67,35 @@ def assistant():
     return {"role": "assistant", "content": "OK"}
 
 
+discover = GeminiProvider.model_window
+
+
 @pytest.fixture(autouse=True)
-def clock(monkeypatch):
-    now = SimpleNamespace(seconds=100)
-    monkeypatch.setattr(sessions, "time", SimpleNamespace(monotonic=lambda: now.seconds))
+def isolated(monkeypatch):
     monkeypatch.setattr(sessions, "_saved", {})
-    yield now
-    for item in sessions._saved.values():
-        item.timer.cancel()
+    monkeypatch.setattr(budget, "_last", {})
+    monkeypatch.setattr(config, "LLM_MAX_HISTORY", 0)
+    monkeypatch.setattr(GeminiProvider, "model_window", lambda self, model: 1_000_000)
+    monkeypatch.setattr(config, "CONTEXT_LIMIT", 131070)
+
+
+@pytest.mark.parametrize("response,expected", [(httpx.Response(200, json={"inputTokenLimit": 1000000}), 1000000),
+                                               (httpx.Response(404), None),
+                                               (httpx.Response(200, json={"inputTokenLimit": True}), None)])
+def test_model_window_uses_effective_model_and_caches(monkeypatch, response, expected):
+    from core.chat.llm_providers import gemini
+    monkeypatch.setattr(gemini, "_windows", {})
+    requests = []
+    def handle(request):
+        requests.append(request)
+        return response
+    p = provider()
+    p._client = httpx.Client(transport=httpx.MockTransport(handle))
+    assert discover(p, "models/other") == expected
+    assert discover(p, "other") == expected
+    assert len(requests) == 1 and requests[0].method == "GET"
+    assert requests[0].url.path == "/v1beta/models/other"
+    assert not requests[0].content
 
 
 def begin(p, history, source="web", chat="chat", settings=None, tools=TOOLS, eligible=True):
@@ -126,65 +150,79 @@ def test_thinking_controls(model, effort, expected):
     assert "thinking_config" not in config and "reasoning_effort" not in config
 
 
-def test_rolling_window_only_user_activity_renews(clock):
+def test_no_idle_cutoff_and_no_replay(monkeypatch):
     first, rows = send()
     assert "previous_interaction_id" not in first
-    clock.seconds += 1799
+    later = time.monotonic() + 86400
+    monkeypatch.setattr(time, "monotonic", lambda: later)
     second, rows = send(rows, "voice")
     assert second["previous_interaction_id"] == "turn-0"
     assert second["input"] == [{"type": "user_input", "content": [{"type": "text", "text": "next"}]}]
     assert "current instructions" in second["system_instruction"] and second["tools"]
-    clock.seconds += 1799
     tick, rows = send(rows, "cadence")
     assert tick["previous_interaction_id"] == "turn-2"
-    clock.seconds += 1
-    after, rows = send(rows)
-    assert "previous_interaction_id" not in after and len(after["input"]) == 7
-    assert send(rows)[0]["previous_interaction_id"] == "turn-6"
+    assert send(rows)[0]["previous_interaction_id"] == "turn-4"
 
 
-@pytest.mark.parametrize("delay", [10, 1799, 1800])
-def test_long_chat_keeps_the_same_visible_history_until_idle(monkeypatch, clock, delay):
-    import config
-    from core.chat import budget
+@pytest.mark.parametrize("window,threshold", [(1000000, 10000), (10000, 8000), (None, 5000)])
+@pytest.mark.parametrize("gap", [0, 1])
+def test_projected_threshold_then_resume(monkeypatch, window, threshold, gap):
     monkeypatch.setattr(config, "CONTEXT_LIMIT", 5000)
-    monkeypatch.setattr(budget, "count_tokens", len)
-    budget.forget("chat")
-    p = provider()
-    history = [m for i in range(24) for m in (user(str(i) + "x" * 240), assistant())]
-
-    def fit(turn, rows):
-        live = user("next")
-        original = rows + [live]
-        result = budget.fit(original, TOOLS, p, "gemini", p.model, 512,
-                            chat="chat", live=live, expiry=lambda name: {"after": 1},
-                            hold=turn.hold)
-        turn.hold = result.history_hold()
-        p.begin_chat(turn, result.messages, live, original)
-        return result
-
-    first = sessions.ChatTurn("chat", p, p.model, {}, TOOLS, "web")
-    initial = fit(first, history)
-    assert initial.out_of_view > 0
-    wire(p, reply("after-tools"))
-    p.chat_completion(initial.messages, TOOLS)
-    rows = history + [user("next"), {"role": "assistant", "content": "", "tool_calls": [
-        {"id": "t", "function": {"name": "search", "arguments": "{}"}}]},
-        {"role": "tool", "name": "search", "tool_call_id": "t", "content": "x" * 300}, assistant()]
-    finish(p, first, rows)
-    clock.seconds += delay
-    budget._sent[budget._k("chat")]["at"] -= delay
-    turn = sessions.ChatTurn("chat", p, p.model, {}, TOOLS, "web")
-    followup = fit(turn, rows)
-    body = p._request(followup.messages, TOOLS, {}, False)
-    assert followup.out_of_view == initial.out_of_view
-    if delay == 1800:
-        assert "previous_interaction_id" not in body
-        assert followup.stubbed == 1
+    monkeypatch.setattr(GeminiProvider, "model_window", lambda self, model: window)
+    _, rows = send()
+    saved = next(iter(sessions._saved.values()))
+    assert saved.used == 29  # cache hits already included
+    saved.used = threshold - min(8192, threshold // 4) - budget.estimate_messages([user("next")], provider()) - gap
+    body, rows = send(rows)
+    if gap:
+        assert body["previous_interaction_id"] == "turn-0" and len(body["input"]) == 1
     else:
-        assert body.get("previous_interaction_id") == "after-tools"
-        assert body["input"] == [{"type": "user_input", "content": [{"type": "text", "text": "next"}]}]
-    budget.forget("chat")
+        assert "previous_interaction_id" not in body and len(body["input"]) == 3
+    body, _ = send(rows)
+    assert body["previous_interaction_id"] == "turn-2" and len(body["input"]) == 1
+
+
+def test_local_turn_limit_does_not_cause_a_rebuild_per_turn(monkeypatch):
+    from core.chat.history import ConversationHistory
+    monkeypatch.setattr(config, "LLM_MAX_HISTORY", 4)
+    history = ConversationHistory()
+    for i in range(6):
+        p = provider()
+        local = history.get_messages_for_llm(context_limit=0)
+        assert len(local) <= 4
+        turn, messages = begin(p, local)
+        bodies = wire(p, reply(f"item-{i}"))
+        p.chat_completion(messages)
+        if i:
+            assert bodies[0]["previous_interaction_id"] == f"item-{i-1}"
+            assert len(bodies[0]["input"]) == 1
+        history.add_user_message("next")
+        history.add_assistant_final(f"answer-{i}")
+        p.finish_chat(turn, history)
+        p.end_turn()
+    meter = budget.meter("chat", 100)
+    assert meter["stored"] and meter["used"] == 29 and meter["limit"] == 262140
+    local = history.get_messages_for_llm(context_limit=0)
+    local[0] = user("edited")
+    assert "previous_interaction_id" not in send(local)[0]
+
+
+@pytest.mark.parametrize("options,expected", [({}, 262140), ({"interaction_idle_minutes": 30}, 262140),
+                                              ({"interaction_idle_minutes": 0}, 0),
+                                              ({"stored_context_multiplier": 0}, 0),
+                                              ({"interaction_idle_minutes": 0, "stored_context_multiplier": 1.5}, 196605)])
+def test_multiplier_for_new_and_existing_installations(options, expected):
+    turn, _ = begin(provider(**options), [])
+    assert turn.rollover == expected
+
+
+def test_missing_usage_falls_back():
+    p = provider()
+    turn, messages = begin(p, [])
+    wire(p, dict(reply("no-usage"), usage=None))
+    p.chat_completion(messages)
+    finish(p, turn, [user("next"), assistant()])
+    assert not sessions._saved
 
 
 def test_intervening_background_exchange_goes_once_as_history():
@@ -200,7 +238,7 @@ def test_intervening_background_exchange_goes_once_as_history():
 
 
 @pytest.mark.parametrize("change", ["edit", "private", "model", "account", "chat", "permissions",
-                                    "clear", "regen", "disabled", "tools", "expired"])
+                                    "clear", "regen", "disabled", "tools", "turn-only"])
 def test_incompatible_state_rebuilds(change):
     _, rows = send()
     opts, args = {}, {}
@@ -224,10 +262,9 @@ def test_incompatible_state_rebuilds(change):
         args["tools"] = []
     if change == "clear":
         sessions.forget("chat")
-    if change == "expired":
-        saved = next(iter(sessions._saved.values()))
-        saved.timer.function()
-        saved.timer.cancel()
+    if change == "turn-only":
+        opts["stored_context_multiplier"] = 0
+
     p = provider(**opts)
     _, messages = begin(p, rows, **args)
     assert "previous_interaction_id" not in p._request(messages, TOOLS, {}, False)
@@ -245,12 +282,18 @@ def test_cancel_incomplete_or_failed_turn_never_commits():
     assert not sessions._saved
 
 
-def test_missing_previous_rebuilds_once_without_replaying_tools():
+@pytest.mark.parametrize("error", [httpx.Response(404, text="Previous interaction not found"),
+                                   httpx.Response(400, text="Input token count exceeded")])
+def test_missing_previous_rebuilds_once_without_replaying_tools(error):
     _, rows = send()
     p = provider()
-    _, messages = begin(p, rows)
-    bodies = wire(p, httpx.Response(404, text="Previous interaction not found"), reply("new"))
-    p.chat_completion(messages)
+    turn, messages = begin(p, rows)
+    def rebuild():
+        return budget.Fit(messages, 100), {"max_tokens": 100}
+    p.begin_chat(turn, messages, messages[-1], messages, rebuild=rebuild)
+    bodies = wire(p, error, reply("new"))
+    p.chat_completion(messages[-1:])
+    assert bodies[1]["generation_config"]["max_output_tokens"] == 100
     assert len(bodies) == 2 and "previous_interaction_id" in bodies[0]
     assert "previous_interaction_id" not in bodies[1] and len(bodies[1]["input"]) == 3
 
@@ -415,21 +458,16 @@ def test_parallel_argument_deltas_and_thoughts_are_separate():
     assert result.content is None and result.thinking == "plan"
 
 
-def test_autonomous_turn_cannot_start_or_prolong_an_expired_session(clock):
+def test_autonomous_turn_cannot_seed():
     _, rows = send(source="cadence")
     assert not sessions._saved
     _, rows = send(rows)
-    clock.seconds += 1790
-    p = provider()
-    turn, messages = begin(p, rows, source="agent")
-    wire(p, reply("late"))
-    p.chat_completion(messages)
-    clock.seconds += 11
-    finish(p, turn, messages[1:] + [assistant()])
-    assert not sessions._saved
+    body, _ = send(rows, "agent")
+    assert body["previous_interaction_id"] == "turn-2"
 
 
-def test_existing_stub_can_continue_but_new_expiry_resets():
+def test_local_stub_does_not_break_continuation_but_actual_edit_does():
+
     old = [user("query"), {"role": "tool", "content": "original"}, assistant()]
     fitted = [old[0], {"role": "tool", "content": "stub", "_stub": True}, old[2]]
     p = provider()
@@ -439,7 +477,7 @@ def test_existing_stub_can_continue_but_new_expiry_resets():
     wire(p, reply("after-stub"))
     p.chat_completion(fitted + [live])
     finish(p, turn, old + [live, assistant()])
-    body, rows = send(fitted + [live, assistant()])
+    body, rows = send(old + [live, assistant()])
     assert body["previous_interaction_id"] == "after-stub"
     rows[1] = dict(rows[1], content="different")
     assert "previous_interaction_id" not in send(rows)[0]
@@ -456,4 +494,4 @@ def test_filtered_link_or_retrieved_document_never_revived():
     p.begin_chat(turn, messages, live, messages)
     body = p._request(messages, None, {}, False)
     assert "previous_interaction_id" not in body and CANONICAL not in json.dumps(body)
-    assert not turn.deadline
+    assert not turn.enabled

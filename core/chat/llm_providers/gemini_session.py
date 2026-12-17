@@ -1,13 +1,15 @@
-"""Short-lived Gemini continuations, scoped to a person's chat in this process."""
+"""Process-local Gemini continuation IDs. Local history is the recovery source."""
 import hashlib
 import json
 import logging
+import math
 import threading
-import time
 from dataclasses import dataclass
 
+import config
 from core import acting, idle, token_perms
-from core.chat.budget import HistoryHold
+from core.chat import budget
+from .gemini import context_multiplier
 
 logger = logging.getLogger(__name__)
 
@@ -19,12 +21,11 @@ def fingerprint(value):
 @dataclass(repr=False)
 class _Saved:
     interaction: str
-    last_person: float
     scope: bytes
     history: bytes
     rows: int
-    hold: HistoryHold | None
-    timer: threading.Timer
+    used: int
+    instructions: int
 
 
 _lock = threading.Lock()
@@ -37,106 +38,114 @@ def forget(chat):
 
 def _take(key):
     with _lock:
-        previous = _saved.pop(key, None)
-    if previous:
-        previous.timer.cancel()
-    return previous
-
-
-def _expire(key, timer):
-    with _lock:
-        if key in _saved and _saved[key].timer is timer:
-            del _saved[key]
+        return _saved.pop(key, None)
 
 
 class ChatTurn:
     """Check out once. Only a completed, persisted reply can put an ID back."""
 
-    def __init__(self, chat, provider, model, settings, tools, source, eligible=True):
+    def __init__(self, chat, provider, model, settings, tools, source, eligible=True,
+                 max_tokens=None):
+        self.chat = chat
         self.key = acting.key(chat, 'Gemini chat continuation')
         previous = _take(self.key)
         self.previous = None
-        self.hold = None
-        self.deadline = 0
-        minutes = provider.config.get('interaction_idle_minutes', 30)
+        self.enabled = False
+        self.output_limit = None
+        self.fresh_limit = self.rollover = 0
+        multiplier = context_multiplier(provider.config)
         if (not eligible or not chat or settings.get('private_chat') or
-                type(minutes) is not int or not 1 <= minutes <= 1440):
+                token_perms.caller_id() is not None or
+                (not previous and not idle.is_person(source)) or
+                type(multiplier) not in (int, float) or not 1 <= multiplier < math.inf):
             return
+        configured = budget._limit()
+        self.fresh_limit, self.rollover = budget.stored_limits(
+            configured, provider.model_window(model), multiplier)
+        if not self.rollover:
+            return
+        self.provider = provider
+        requested = max_tokens if type(max_tokens) is int and max_tokens > 0 else 8192
+        self.reserve = min(requested, max(budget.REPLY_FLOOR, self.rollover // 4))
+        self.requested = requested
         self.scope = fingerprint([
             provider.config.get('connection_key'), provider.root, provider.api_key,
-            provider.config.get('extra_headers'), model, settings, tools, token_perms.caller_id(),
-            provider.config.get('youtube_enabled'), provider.config.get('youtube_max_urls'), minutes,
+            provider.config.get('extra_headers'), model, settings, tools,
+            provider.config.get('youtube_enabled'), provider.config.get('youtube_max_urls'),
+            configured, multiplier,
         ])
-        now = time.monotonic()
-        if previous and previous.scope == self.scope and now < previous.last_person + 60 * minutes:
+        if previous and previous.scope == self.scope:
             self.previous = previous
-            self.hold = previous.hold
         elif previous:
-            logger.info("Gemini rebuilding chat context: scope changed or idle limit reached")
-        if idle.is_person(source) and token_perms.caller_id() is None:
-            self.last_person = now
-        elif self.previous:
-            self.last_person = self.previous.last_person
-        else:
-            return
-        self.deadline = self.last_person + 60 * minutes
+            logger.info("Gemini rebuilding chat context: scope changed")
+            if not idle.is_person(source):
+                return
+        self.enabled = True
 
     def resume(self, messages, live, original):
-        # Compare the actual fitted history, so edits, expiry and trimming break
-        # the chain. Never keep retrieved documents or ephemeral images alive.
-        if not self.deadline:
+        if not self.enabled:
             return None
-        at = next((i for i, row in enumerate(messages) if row is live), None)
-        if at is None or (at and messages[at - 1].get('_inject')):
-            self.deadline = 0
+        at = next((i for i, row in enumerate(original) if row is live), None)
+        if at is None or (at and original[at - 1].get('_inject')):
+            # Retrieved documents and ephemeral media cannot enter saved state.
+            self.enabled = False
             return None
-        self.fitted = [m for m in messages[:at] if m.get('role') != 'system']
-        # The local transcript retains full tool results even when the budgeter
-        # sends stubs. Compare like with like on both sides of the new turn.
-        local = [m for m in original if m.get('role') != 'system' and m is not live]
-        self.length = len(local)
-        self.digest = fingerprint(local)
+        # Check the canonical local transcript, never a budgeter's changing
+        # projection. Only hashes and counts survive the turn.
+        local = [m for m in original[:at] if m.get('role') != 'system']
+        # The optional turn cap in ConversationHistory drops the oldest
+        # exchange when this reply lands. Compare the surviving rows on save,
+        # but still validate the entire pre-turn view against the saved ID.
+        limit = getattr(config, "LLM_MAX_HISTORY", 0)
+        retained = local
+        if limit:
+            turns = [i for i, row in enumerate(local) if budget._is_person(row)]
+            if len(turns) >= limit // 2:
+                retained = local[turns[1]:] if len(turns) > 1 else []
+        self.length = len(retained)
+        self.digest = fingerprint(retained)
+        self.instructions = budget.estimate_messages(
+            [m for m in messages if m.get('role') == 'system' or m.get('_ghost')], self.provider)
         previous = self.previous
-        if previous and time.monotonic() < self.deadline:
-            # A background task can append a completed exchange between
-            # user turns. Deliver it once as ordinary history, never as
-            # native tool calls, and still verify the entire saved prefix.
-            extra = self.fitted[previous.rows:]
-            if (previous.history == fingerprint(self.fitted[:previous.rows])
-                    and (not extra or (extra[0].get('role') == 'user'
-                                      and extra[-1].get('role') == 'assistant'))):
-                return previous.interaction, extra + messages[at:]
-            logger.info("Gemini rebuilding chat context: visible history changed")
-        return None
+        if not previous:
+            return None
+        extra = local[previous.rows:]
+        if (previous.history != fingerprint(local[:previous.rows]) or
+                (extra and (extra[0].get('role') != 'user' or extra[-1].get('role') != 'assistant'))):
+            logger.info("Gemini rebuilding chat context: transcript changed")
+            return None
+        # Include an intervening background exchange once, as ordinary history.
+        delta = extra + original[at:]
+        incoming = budget.estimate_messages(delta, self.provider)
+        if self.provider.microphone:
+            # 16 kHz mono 16-bit PCM, base64 encoded. Estimate audio separately
+            # because the transcript contains only a microphone marker.
+            incoming += math.ceil(len(self.provider.microphone.get('data', '')) * 3 / 4 / 32000 * 32)
+        projected_input = previous.used + incoming + max(0, self.instructions - previous.instructions)
+        projected = projected_input + self.reserve
+        if projected >= self.rollover:
+            logger.info("Gemini rebuilding chat context: projected=%d threshold=%d",
+                        projected, self.rollover)
+            return None
+        if projected_input + self.requested > self.rollover:
+            self.output_limit = self.rollover - projected_input
+        logger.info("Gemini stored context: used=%d projected=%d threshold=%d",
+                    previous.used, projected, self.rollover)
+        return previous.interaction, delta
 
-    def save(self, interaction, session):
-        if not interaction or time.monotonic() >= self.deadline:
+    def save(self, interaction, session, used):
+        if not self.enabled or not interaction or type(used) is not int or used <= 0:
             return
         try:
-            self._save(interaction, session.get_messages_for_llm(context_limit=0))
+            rows = session.get_messages_for_llm(context_limit=0)
+            if (len(rows) <= self.length or fingerprint(rows[:self.length]) != self.digest
+                    or rows[self.length].get('role') != 'user'
+                    or rows[-1].get('role') != 'assistant'):
+                return
+            saved = _Saved(interaction, self.scope, fingerprint(rows), len(rows),
+                           used, self.instructions)
+            with _lock:
+                _saved[self.key] = saved
+            budget.record_stored(self.chat, used, self.rollover)
         except Exception as exc:
-            # Never turn a successful, already saved reply into an error row.
             logger.warning("Gemini continuation unavailable after reply (%s)", type(exc).__name__)
-
-    def _save(self, interaction, rows):
-        # A changed prefix can mean that a row was evicted or edited during
-        # generation. The only additions should be this turn and its tools.
-        if (len(rows) <= self.length or fingerprint(rows[:self.length]) != self.digest
-                or rows[self.length].get('role') != 'user'
-                or rows[-1].get('role') != 'assistant'):
-            return
-        visible = self.fitted + rows[self.length:]
-        digest = fingerprint(visible)
-        delay = self.deadline - time.monotonic()
-        if delay <= 0:
-            return
-        key = self.key
-        timer = threading.Timer(delay, lambda: _expire(key, timer))
-        timer.daemon = True
-        with _lock:
-            old = _saved.get(key)
-            if old:
-                old.timer.cancel()
-            _saved[key] = _Saved(interaction, self.last_person, self.scope, digest,
-                                 len(visible), self.hold, timer)
-            timer.start()

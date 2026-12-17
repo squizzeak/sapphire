@@ -26,10 +26,11 @@ function contextDialog({ chat, meter, parts, image_count, tools, thinking_stored
     const toolRows = tools.slice(0, 12).map(t => contextBar(t.name, t.schema + t.calls + t.results, total,
         t.runs ? `${t.runs} run${t.runs === 1 ? '' : 's'}, ${t.results.toLocaleString()} in results` : 'definition only'));
     const notes = [
+        meter.stored ? 'The total shows Gemini usage against the rollover threshold. The breakdown estimates the last local rebuild. New turns use the stored interaction until the next input and reply reserve reach the threshold.' :
         meter.measured ? 'From her last send.' : 'Not measured since the app started or this history last changed, so this is the stored chat, without the prompt, tool definitions or images. Send a message to measure it.',
         meter.out_of_view ? `${meter.out_of_view} oldest turn(s) are out of her view.` : '',
         meter.stubbed ? `${meter.stubbed} old tool result(s) were cut to one line.` : '',
-        `Thinking stored in this chat: ${thinking_stored.toLocaleString()} tokens. Only what is listed above gets sent.`,
+        meter.stored ? '' : `Thinking stored in this chat: ${thinking_stored.toLocaleString()} tokens. Only what is listed above gets sent.`,
         pictures_stored ? `Pictures saved in tool results: ${pictures_stored}.` : '',
     ].filter(Boolean).map(n => `<p class="cm-hint" style="margin:4px 0">${escapeHtml(n)}</p>`).join('');
     showModal(`Context: ${chat}`, [{ type: 'html', value:

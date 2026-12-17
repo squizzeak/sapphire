@@ -1,8 +1,11 @@
 """Gemini Interactions. A provider instance belongs to one Sapphire turn."""
 from functools import partial
+import hashlib
 import json
 import logging
 import re
+import threading
+import time
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -15,6 +18,15 @@ logger = logging.getLogger(__name__)
 _GOOGLE = "https://generativelanguage.googleapis.com/v1beta"
 _URL = re.compile(r"""https?://[^\s<>"'\x60]+""", re.I)
 _VIDEO = re.compile(r"[\w-]{11}", re.ASCII)
+_windows = {}
+_windows_lock = threading.Lock()
+
+
+def context_multiplier(config):
+    # A legacy zero explicitly selected turn-only reuse. Positive idle
+    # durations are superseded by token-based rollover.
+    return config.get("stored_context_multiplier",
+                      0 if config.get("interaction_idle_minutes") == 0 else 2)
 
 
 class GeminiError(RuntimeError):
@@ -190,6 +202,8 @@ class GeminiProvider(BaseProvider):
 
     def end_turn(self):
         self._completed = None
+        self._used = None
+        self._rebuild = None
         self._resume = None
         self._watched = set()
         self.microphone = None
@@ -201,11 +215,16 @@ class GeminiProvider(BaseProvider):
         self._pending = {}
         self._videos = {}
 
-    def begin_chat(self, turn, messages, live, original):
+    def begin_chat(self, turn, messages, live, original, rebuild=None):
         self._resume = turn.resume(messages, live, original)
+        self._rebuild = rebuild if self._resume else None
 
     def finish_chat(self, turn, session):
-        turn.save(self._completed, session)
+        turn.save(self._completed, session, self._used)
+
+    @property
+    def continuing(self):
+        return bool(self._previous or self._resume)
 
     def watch_executor(self, call_id, snapshot):
         # Keep all the normal toolset, privacy, token and plugin checks. Bind
@@ -240,6 +259,34 @@ class GeminiProvider(BaseProvider):
 
     def _headers(self):
         return {**self.request_headers(), "x-goog-api-key": self.api_key or ""}
+
+    def model_window(self, model):
+        """Discover the effective model's input limit. No chat data leaves here."""
+        name = model.removeprefix("models/")
+        if not re.fullmatch(r"[\w.-]+", name) or name in (".", ".."):
+            return None
+        headers = self._headers()
+        key = (self.root, name, hashlib.sha256(json.dumps(headers, sort_keys=True).encode()).digest())
+        with _windows_lock:
+            until, limit = _windows.get(key, (0, None))
+            if time.monotonic() < until:
+                return limit
+        try:
+            response = self._client.get(f"{self.root}/models/{name}", headers=headers,
+                                        timeout=self.health_check_timeout, follow_redirects=False)
+            response.raise_for_status()
+            limit = response.json().get("inputTokenLimit")
+            if type(limit) is not int or limit <= 0:
+                limit = None
+        except (httpx.HTTPError, ValueError, AttributeError):
+            limit = None
+        if limit is None:
+            logger.info("Gemini model window unavailable, using Sapphire's context limit")
+        with _windows_lock:
+            if len(_windows) >= 128:
+                _windows.pop(next(iter(_windows)))
+            _windows[key] = (time.monotonic() + (3600 if limit else 60), limit)
+        return limit
 
     def list_models(self):
         response = self._client.get(self.root + "/models", headers=self._headers(),
@@ -331,7 +378,9 @@ class GeminiProvider(BaseProvider):
     def _run(self, messages, tools, params, stream):
         continuing = bool(self._previous)
         resuming = bool(self._resume)
+        rebuild, self._rebuild = self._rebuild, None
         self._completed = None
+        self._used = None
         video = bool(self._videos) or any(m.get("_gemini_videos") for m in messages)
         try:
             body = self._request(messages, tools, params or {}, stream)
@@ -348,9 +397,12 @@ class GeminiProvider(BaseProvider):
                     detail = r.read()[:4096]
                     # Only an explicit rejection of a prior *chat* ID is safe
                     # to retry. Tool continuations never replay completed work.
-                    if (resuming and r.status_code in (400, 404, 410) and
-                            re.search(rb"previous.interaction|interaction.{0,100}(?:not found|expired)", detail, re.I)):
-                        logger.info("Gemini rejected the prior chat ID, rebuilding from local history")
+                    if (resuming and r.status_code in (400, 404, 410, 413) and
+                            re.search(rb"previous.interaction|interaction.{0,100}(?:not found|expired)|context (?:length|window)|input token count|too many tokens", detail, re.I)):
+                        logger.info("Gemini rejected the stored context, rebuilding from local history")
+                        if rebuild:
+                            fitted, params = rebuild()
+                            messages = fitted.messages
                         yield from self._run(messages, tools, params, stream)
                         return
                     raise _error(r.status_code, detail, video)
@@ -434,8 +486,8 @@ class GeminiProvider(BaseProvider):
         # Google includes cache hits in input. Sapphire budgets them separately.
         cached = u.get("total_cached_tokens") or 0
         usage = {"prompt_tokens": max(0, (u.get("total_input_tokens") or 0) - cached),
-                 "completion_tokens": u.get("total_output_tokens", 0),
-                 "total_tokens": u.get("total_tokens", 0),
+                 "completion_tokens": u.get("total_output_tokens") or 0,
+                 "total_tokens": u.get("total_tokens") or 0,
                  "cache_read_tokens": cached}
         if "total_thought_tokens" in u:
             usage["reasoning_tokens"] = u["total_thought_tokens"]
@@ -444,6 +496,12 @@ class GeminiProvider(BaseProvider):
                 usage["audio_input_tokens"] = part.get("tokens")
         if not tools_out and status == "completed":
             self._completed = interaction_id
+            # One request snapshot, including cached input. Never add the
+            # totals of earlier tool rounds to this number.
+            self._used = usage["total_tokens"]
+            if u.get("total_input_tokens"):
+                self._used = max(self._used, u["total_input_tokens"] + usage["completion_tokens"]
+                                 + (u.get("total_thought_tokens") or 0))
         if tools_out:
             self._previous = interaction_id
             self._pending = {tc.id: tc.name for tc in tools_out}
