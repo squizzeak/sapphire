@@ -203,6 +203,7 @@ class GeminiProvider(BaseProvider):
     def end_turn(self):
         self._completed = None
         self._used = None
+        self._resumed_chat = False
         self._rebuild = None
         self._resume = None
         self._watched = set()
@@ -220,7 +221,7 @@ class GeminiProvider(BaseProvider):
         self._rebuild = rebuild if self._resume else None
 
     def finish_chat(self, turn, session):
-        turn.save(self._completed, session, self._used)
+        turn.save(self._completed, session, self._used, resumed=self._resumed_chat)
 
     @property
     def continuing(self):
@@ -378,6 +379,10 @@ class GeminiProvider(BaseProvider):
     def _run(self, messages, tools, params, stream):
         continuing = bool(self._previous)
         resuming = bool(self._resume)
+        # The first accepted request decides the context source for the
+        # whole turn. A retry from history resets it, tool rounds preserve it.
+        if not continuing:
+            self._resumed_chat = resuming
         rebuild, self._rebuild = self._rebuild, None
         self._completed = None
         self._used = None

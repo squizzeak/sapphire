@@ -34,7 +34,7 @@ function contextDialog({ chat, meter, parts, image_count, tools, thinking_stored
         pictures_stored ? `Pictures saved in tool results: ${pictures_stored}.` : '',
     ].filter(Boolean).map(n => `<p class="cm-hint" style="margin:4px 0">${escapeHtml(n)}</p>`).join('');
     showModal(`Context: ${chat}`, [{ type: 'html', value:
-        `<div style="font-weight:600">${meter.used.toLocaleString()} of ${meter.limit.toLocaleString()} tokens (${meter.percent}%)${meter.server ? `, model holds ${meter.server.toLocaleString()}` : ''}</div>`
+        `<div style="font-weight:600">${escapeHtml(api.contextSummary(meter))}${meter.server ? `, model holds ${meter.server.toLocaleString()}` : ''}</div>`
         + rows.join('') + (toolRows.length ? `<h4 style="margin:14px 0 4px">Biggest tools</h4>${toolRows.join('')}` : '')
         + (tools.length > 12 ? `<p class="cm-hint">and ${tools.length - 12} more</p>` : '') + notes }], null);
 }
@@ -57,7 +57,7 @@ const dialogs = {
         `- Provider: ${s.provider}${s.model ? ' / ' + s.model : ''}`,
         `- Toolset: ${s.toolset || 'none'}`,
         `- History: ${s.turns} turns, ${s.messages} messages`,
-        `- Context: ${s.context.used.toLocaleString()} of ${s.context.limit.toLocaleString()} tokens (${s.context.percent}%)${s.context.measured ? '' : ', stored messages only so far'}`,
+        `- ${api.contextSummary(s.context)}${s.context.measured ? '' : ', stored messages only so far'}`,
         `- Private: ${s.private ? 'yes' : 'no'}`,
         `- Replying now: ${s.streaming ? 'yes' : 'no'}`,
     ].join('\n')),

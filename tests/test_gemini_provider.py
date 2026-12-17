@@ -216,6 +216,36 @@ def test_multiplier_for_new_and_existing_installations(options, expected):
     assert turn.rollover == expected
 
 
+def test_meter_follows_request_across_rollover_and_new_chain(monkeypatch):
+    monkeypatch.setattr(config, "CONTEXT_LIMIT", 5000)
+    monkeypatch.setattr(GeminiProvider, "model_window", lambda self, model: 6000)
+    rows = []
+    for i, remote in enumerate([False, True, False, True]):
+        p = provider()
+        turn, messages = begin(p, rows)
+        if not p.continuing:
+            fitted = budget.fit(messages, TOOLS, p, "gemini", p.model, 512,
+                                chat="chat", live=messages[-1], fresh=True, limit=turn.fresh_limit)
+            messages = fitted.messages
+        pending = budget.meter("chat", 0)
+        assert pending["stored"] == remote and pending["estimated"]
+        response = reply(str(i))
+        if i == 1:
+            response["usage"]["total_tokens"] = 4700
+        bodies = wire(p, response)
+        p.chat_completion(messages, TOOLS)
+        rows.extend([user("next"), assistant()])
+        finish(p, turn, rows)
+        assert ("previous_interaction_id" in bodies[0]) == remote
+        meter = budget.meter("chat", 0)
+        assert meter["stored"] == remote
+        assert meter["estimated"] != remote
+        assert meter["limit"] == (4800 if remote else 3840)
+        assert meter["used"] == (response["usage"]["total_tokens"] if remote else fitted.estimate)
+        assert budget.report("chat", rows)["meter"] == meter
+        assert not budget.meter("other", 0)["stored"]
+
+
 def test_missing_usage_falls_back():
     p = provider()
     turn, messages = begin(p, [])
@@ -289,10 +319,14 @@ def test_missing_previous_rebuilds_once_without_replaying_tools(error):
     p = provider()
     turn, messages = begin(p, rows)
     def rebuild():
-        return budget.Fit(messages, 100), {"max_tokens": 100}
+        return budget.fit(messages, chat="chat", max_tokens=100, live=messages[-1],
+                          limit=turn.fresh_limit, fresh=True), {"max_tokens": 100}
     p.begin_chat(turn, messages, messages[-1], messages, rebuild=rebuild)
     bodies = wire(p, error, reply("new"))
     p.chat_completion(messages[-1:])
+    finish(p, turn, messages[1:] + [assistant()])
+    meter = budget.meter("chat", 0)
+    assert not meter["stored"] and meter["limit"] == 131070 and meter["estimated"]
     assert bodies[1]["generation_config"]["max_output_tokens"] == 100
     assert len(bodies) == 2 and "previous_interaction_id" in bodies[0]
     assert "previous_interaction_id" not in bodies[1] and len(bodies[1]["input"]) == 3
@@ -346,7 +380,9 @@ def test_video_in_native_tool_result_then_followup(stream):
     assert len(results[1]["result"]) == 1
     rows = messages[1:] + [assistant()]
     finish(p, turn, rows)
+    assert not budget.meter("chat", 0)["stored"]
     follow, _ = send(rows)
+    assert budget.meter("chat", 0)["stored"]
     assert follow["previous_interaction_id"] == "done" and CANONICAL not in json.dumps(follow)
 
 

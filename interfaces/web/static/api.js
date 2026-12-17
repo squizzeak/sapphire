@@ -20,29 +20,39 @@ const _viewQS = (sep = '?') => {
     return v ? `${sep}chat=${encodeURIComponent(v)}` : '';
 };
 
-// The context bar (core/chat/budget.py meter): Context Limit is the full width,
-// the fill is what her last turn really sent, and a notch marks where the
-// model's own window ends when it holds less (a local server's loaded context).
-const updateContextBar = (context) => {
+// Context source is the history used on this turn, independent of where
+// the model runs. The composer and slash commands use the same reading.
+export function contextSummary(context) {
+    const source = context.stored ? 'Remote' : 'Local';
+    const used = (context.estimated ? '≈' : '') + context.used.toLocaleString();
+    const limit = context.limit ? ' / ' + context.limit.toLocaleString() : '';
+    const percent = context.limit ? ` · ${context.percent}%` : ' · No set limit';
+    return `${source} context · ${used}${limit} tokens${percent}`;
+}
+
+const updateContextBar = (context, chat) => {
+    const viewed = getViewedChat();
+    if (!context || (chat && viewed && chat !== viewed)) return;
     const bar = document.getElementById('context-bar');
     const notch = document.getElementById('context-notch');
-    if (!bar || !context) return;
-
-    if (!context.limit) {                 // no limit of ours and no window known
-        bar.style.display = 'none';
-        if (notch) notch.style.display = 'none';
-        return;
-    }
-
-    const n = v => Number(v || 0).toLocaleString();
-    const label = context.stored ? 'Stored context relative to rollover' : context.measured ? 'Sent last turn' : 'This chat';
-    const parts = [`${label}: ${n(context.used)} of ${n(context.limit)} tokens (${context.percent}%)`];
-    if (context.server) parts.push(`the model holds ${n(context.server)}`);
-    if (context.out_of_view) parts.push(`${context.out_of_view} oldest turn${context.out_of_view === 1 ? '' : 's'} out of her view`);
+    const usage = document.getElementById('context-usage');
+    const summary = contextSummary(context);
+    const parts = [context.stored
+        ? 'Gemini continuation against the rollover threshold'
+        : context.measured ? 'Estimated local prompt against the context budget' : 'Estimated from local chat history'];
+    if (context.estimated) parts.push('≈ indicates an estimate');
+    if (context.server) parts.push(`The model holds ${context.server.toLocaleString()} tokens`);
+    if (context.out_of_view) parts.push(`${context.out_of_view} oldest turn${context.out_of_view === 1 ? '' : 's'} out of view`);
     if (context.stubbed) parts.push(`${context.stubbed} old tool result${context.stubbed === 1 ? '' : 's'} shortened`);
-    bar.style.display = 'block';
+    if (usage) {
+        if (usage.textContent !== summary) usage.textContent = summary;
+        usage.title = parts.join(' · ');
+        usage.hidden = false;
+    }
+    if (!bar) return;
+    bar.style.display = context.limit ? 'block' : 'none';
     bar.style.width = `${context.percent}%`;
-    bar.title = parts.join(' · ');
+    bar.title = [summary, ...parts].join(' · ');
     if (notch) {
         notch.style.display = context.notch ? 'block' : 'none';
         if (context.notch) {
@@ -58,7 +68,7 @@ export const fetchStatus = async () => {
     // The bar shows the chat on screen: /api/status measures the ACTIVE chat,
     // so while the view is bound to another (a room) /api/history owns it.
     if (status?.context && !getBoundChat()) {
-        updateContextBar(status.context);
+        updateContextBar(status.context, status.active_chat);
     }
     return status;
 };
@@ -70,7 +80,7 @@ export const fetchHistoryFull = async () => {
     const response = await fetchWithTimeout('/api/history' + _boundQS());
     // Update context bar if context info is present
     if (response && response.context) {
-        updateContextBar(response.context);
+        updateContextBar(response.context, response.chat_name);
     }
     // Remote pictures are drawn only in a chat the server says is NOT private
     // (shared/inline-md.js). ANY answer that is not a clear "not private" closes

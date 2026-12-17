@@ -24,6 +24,7 @@ export const chatMode = {
     formArea: `
                         <div id="context-bar"></div>
                         <div id="context-notch"></div>
+                        <output id="context-usage" aria-live="polite" aria-atomic="true" hidden></output>
                         <div id="attach-row">
                             <div id="image-preview-area" style="display: none;"></div>
                             <div id="doc-pills"></div>

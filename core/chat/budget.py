@@ -459,7 +459,7 @@ def fit(messages, tools=None, provider=None, provider_key='', model='', max_toke
     raw = schema + sum(tk)
     if not window:
         shape = _trace(chat, label, None, warm, 0, 0, msgs, sys_end, stubbed)
-        _remember(chat, int(raw * ratio), server, 0, stubbed, _parts(msgs, tools, family) if chat else None, ratio, shape)
+        _remember(chat, int(raw * ratio), server, 0, stubbed, _parts(msgs, tools, family) if chat else None, ratio, shape, limit)
         _record(chat, key, ids)
         return Fit(msgs, max_tokens, None, limit, server, int(raw * ratio), raw, 0, 0, stubbed, key)
 
@@ -524,7 +524,7 @@ def fit(messages, tools=None, provider=None, provider_key='', model='', max_toke
     if max_tokens or (server and window == server):    # never ask for more reply than the window has left
         send = max(floor, min(asked, window - est - margin))
     shape = _trace(chat, label, window, warm, held0, out_of_view, msgs, sys_end, stubbed)
-    _remember(chat, est, server, out_of_view, stubbed, _parts(msgs, tools, family) if chat else None, ratio, shape)
+    _remember(chat, est, server, out_of_view, stubbed, _parts(msgs, tools, family) if chat else None, ratio, shape, limit)
     _record(chat, key, ids)
     return Fit(msgs, send, window, limit, server, est, raw, reserve, out_of_view, stubbed, key)
 
@@ -571,11 +571,11 @@ def _record(chat, key, ids):
             _sender[key] = _k(chat)
 
 
-def _remember(chat, est, server, out_of_view, stubbed, parts=None, ratio=1.0, shape=None):
+def _remember(chat, est, server, out_of_view, stubbed, parts=None, ratio=1.0, shape=None, limit=None):
     if chat:
         with _lock:
             _last[_k(chat)] = {'used': est, 'server': server, 'out_of_view': out_of_view, 'stubbed': stubbed,
-                           'parts': parts, 'ratio': ratio, 'shape': shape}
+                           'parts': parts, 'ratio': ratio, 'shape': shape, 'limit': limit}
 
 
 def _first_row(msgs, sys_end) -> str:
@@ -612,30 +612,29 @@ def _trace(chat, label, window, warm, held, n, msgs, sys_end, stubbed):
     return shape
 
 
-def record_stored(chat, used, rollover):
+def record_stored(chat, used, rollover, *, estimated=False):
     """Show provider usage while keeping the last local fit's breakdown."""
     with _lock:
         key = _k(chat)
         last = _last.get(key, {'server': None, 'stubbed': 0, 'out_of_view': 0})
-        _last[key] = dict(last, used=used, rollover=rollover)
+        _last[key] = dict(last, used=used, rollover=rollover, estimated=estimated)
 
 
 def meter(chat, fallback_used: int) -> dict:
-    """The context bar: {used, limit, percent, notch, server, out_of_view,
-    stubbed, measured}. The bar spans Context Limit (Krem's vote: our setting
-    is the 100%); `notch` marks where the server's own window ends when that
-    is smaller; `used` is what this chat's last fit really sent (measured), or
-    the stored chat counted (fallback_used) before any turn this run."""
+    """Use the budget of the request that ran, including a reduced local
+    rebuild limit. A newly saved ID only becomes remote on reuse."""
     last = _last.get(_k(chat)) if chat else None
     used = last['used'] if last else int(fallback_used or 0)
-    server = last.get('server') if last else None
     rollover = last.get('rollover') if last else None
-    limit = rollover or _limit() or server or 0
+    server = last.get('server') if last and not rollover else None
+    local = last.get('limit') if last else None
+    limit = rollover or (_limit() if local is None else local) or server or 0
     pct = min(100, int(used * 100 / limit)) if limit else 0
     notch = round(server * 100 / limit, 1) if server and limit and server < limit else None
     return {'used': used, 'limit': limit, 'percent': pct, 'notch': notch, 'server': server,
             'out_of_view': last['out_of_view'] if last else 0, 'stubbed': last['stubbed'] if last else 0,
-            'measured': bool(last), **({'stored': True} if rollover else {})}
+            'measured': bool(last), 'stored': bool(rollover),
+            'estimated': not rollover or last['estimated']}
 
 
 def _parts(msgs, tools, family) -> dict:

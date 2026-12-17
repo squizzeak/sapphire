@@ -5183,6 +5183,17 @@ span[data-image-gone] {
     position: relative;
 }
 
+#context-usage:not([hidden]) {
+    display: block;
+    max-width: var(--chat-max-width);
+    margin: 0 auto var(--space-xs);
+    color: var(--text-muted);
+    font-size: var(--font-sm);
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+    line-height: 1.4;
+}
+
 #context-bar {
     position: absolute;
     top: 0;

@@ -131,11 +131,14 @@ class ChatTurn:
             self.output_limit = self.rollover - projected_input
         logger.info("Gemini stored context: used=%d projected=%d threshold=%d",
                     previous.used, projected, self.rollover)
+        budget.record_stored(self.chat, projected_input, self.rollover, estimated=True)
         return previous.interaction, delta
 
-    def save(self, interaction, session, used):
+    def save(self, interaction, session, used, *, resumed):
         if not self.enabled or not interaction or type(used) is not int or used <= 0:
             return
+        if resumed:
+            budget.record_stored(self.chat, used, self.rollover)
         try:
             rows = session.get_messages_for_llm(context_limit=0)
             if (len(rows) <= self.length or fingerprint(rows[:self.length]) != self.digest
@@ -146,6 +149,5 @@ class ChatTurn:
                            used, self.instructions)
             with _lock:
                 _saved[self.key] = saved
-            budget.record_stored(self.chat, used, self.rollover)
         except Exception as exc:
             logger.warning("Gemini continuation unavailable after reply (%s)", type(exc).__name__)
