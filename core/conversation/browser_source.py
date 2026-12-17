@@ -52,6 +52,7 @@ class BrowserConversationSource:
         self._stop_flag = threading.Event()      # barge/abort for the current turn
         self._playback_done = threading.Event()  # client drained its audio queue
         self._playing = False
+        self._frames = self._speech_frames = self._peak = 0
 
     # ── SOURCE lifecycle (also the driver's per-turn sink re-arm; idempotent) ──
     def start(self):
@@ -82,6 +83,9 @@ class BrowserConversationSource:
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None
+        if self.driver.neon_chat:
+            logger.info("[CONV] Gemini mic frames=%d peak=%d speech_frames=%d",
+                        self._frames, self._peak, self._speech_frames)
         logger.info("[CONV] browser source closed")
 
     # ── PARK / RESUME: the socket dropped without an Off (manager holds the grace) ──
@@ -123,6 +127,8 @@ class BrowserConversationSource:
         self._playback_done.set()
 
     def _loop(self):
+        peak = 0
+        speech = False
         while self._running:
             try:
                 data = self._q.get(timeout=0.5)
@@ -133,8 +139,21 @@ class BrowserConversationSource:
                 frame = self._pcm_buf[:_FRAME_BYTES]
                 self._pcm_buf = self._pcm_buf[_FRAME_BYTES:]
                 try:
-                    is_sp = self.gate.is_speech(np.frombuffer(frame, dtype=np.int16))
+                    samples = np.frombuffer(frame, dtype=np.int16)
+                    is_sp = self.gate.is_speech(samples)
                     self.driver.push_frame(frame, is_sp)
+                    if self.driver.neon_chat:
+                        # Report only to the originating socket, once per 160 ms.
+                        # Convert before negation so -32768 doesn't overflow.
+                        peak = max(peak, int(samples.max()), -int(samples.min()))
+                        speech = speech or is_sp
+                        self._peak = max(self._peak, peak)
+                        self._frames += 1
+                        self._speech_frames += int(is_sp)
+                        if self._frames % 5 == 0:
+                            self._send({"type": "mic_level", "peak": peak, "speech": speech})
+                            peak = 0
+                            speech = False
                 except Exception as e:
                     logger.error(f"[CONV] browser frame processing failed: {e}")
 

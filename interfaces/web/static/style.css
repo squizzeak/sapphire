@@ -490,6 +490,8 @@ body {
 .mic-split:has(> #mic-btn.stt-needs-restart:not(.tts-playing)) > .mic-caret { border-color: var(--warning, orange); }
 .mic-split:has(> #mic-btn.stt-disabled:not(.tts-playing):hover) > .mic-caret { border-color: var(--border); }
 .neon-note { max-width: 230px; margin-top: 6px; color: var(--text-muted); font-size: var(--font-xs); line-height: 1.4; }
+#gemini-mic { max-width: 230px; font-size: var(--font-xs); overflow-wrap: anywhere; }
+#gemini-mic meter { width: 100%; }
 .mic-flyout-row { display: flex; align-items: center; gap: 8px; }
 .mic-flyout-row #volume-slider { flex: 1; min-width: 120px; }
 .mic-flyout-label {
@@ -5648,6 +5650,9 @@ span[data-image-gone] {
     .chat-sidebar.collapsed {
         width: 0;
     }
+
+    /* Keep the opened mic menu tappable above the mobile sidebar. */
+    .mic-flyout { z-index: 999; }
 
     .form-wrapper {
         padding: var(--space-sm);

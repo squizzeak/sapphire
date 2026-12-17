@@ -26,6 +26,7 @@
 //             device, never every open tab.
 import * as audio from '../audio.js';
 import { showToast } from '../shared/toast.js';
+import { flash } from '../shared/notify.js';
 import { micAudio, micWhy } from '../shared/mic-words.js';
 import { getViewedChat } from '../core/bound-chat.js';
 
@@ -51,6 +52,7 @@ let wanted = false;
 let neonChat = null;
 let voicePlayer = null;
 let ready = false;
+let micMonitor = null;
 export const isNeon = () => !!neonChat;
 // Speaker bleed can trip voice detection on an iPhone. Keep the other
 // browser and Gemini routes interruptible by speech.
@@ -83,6 +85,8 @@ export const stop = () => {
 };
 
 const _teardown = () => {
+    micMonitor?.close();
+    micMonitor = null;
     if (voicePlayer) {
         voicePlayer.pause();
         voicePlayer.removeAttribute('src');
@@ -139,12 +143,69 @@ const _watchForIdle = () => {
     }, 100);
 };
 
+// The meter reflects audio that reached the speech detector. Keep the
+// device name and troubleshooting prompts local to the capturing tab.
+function monitorMic(track) {
+    const panel = document.getElementById('gemini-mic');
+    if (!panel || !track) return null;
+    const meter = panel.querySelector('meter');
+    const status = panel.querySelector('.mic-status');
+    panel.querySelector('.mic-flyout-label').textContent = track.label || 'Browser mic';
+    panel.hidden = false;
+    meter.value = 0;
+    status.textContent = 'Waiting for audio…';
+    const settings = window.__managed ? 'STT' : 'Audio';
+    const hint = `Check mute or choose a mic in Settings › ${settings} › Browser Mic.`;
+    const ended = () => {
+        stop();
+        flash('Microphone disconnected. ' + hint, 'warning', 8);
+    };
+    track.addEventListener('ended', ended);
+    const started = Date.now();
+    let timeout, hadSignal = false, warned = false;
+    function watch() {
+        clearTimeout(timeout);
+        timeout = setTimeout(() => {
+            meter.value = 0;
+            status.textContent = 'No audio packets received. Turn Gemini voice off and on again.';
+            flash(status.textContent, 'warning', 8);
+        }, 4000);
+    }
+    watch();
+    return {
+        update({ peak, speech }) {
+            watch();
+            const paused = manualStopOnly() && (turnOpen || idlePoll);
+            if (peak) hadSignal = true;
+            meter.value = paused ? 0 : Math.sqrt(peak / 32768);
+            if (paused) status.textContent = 'Mic paused during reply. Tap Stop to interrupt.';
+            else if (track.muted || (!hadSignal && Date.now() - started > 6000)) {
+                status.textContent = 'No mic signal. ' + hint;
+                if (!warned) flash(status.textContent, 'warning', 8);
+                warned = true;
+            } else {
+                status.textContent = speech ? 'Speech detected' : peak ? 'Sound detected' : 'Quiet';
+            }
+        },
+        close() {
+            clearTimeout(timeout);
+            track.removeEventListener('ended', ended);
+            panel.hidden = true;
+            panel.querySelector('.mic-flyout-label').textContent = '';
+        },
+    };
+}
+
 const _onMessage = (msg) => {
     switch (msg.type) {
         case 'ready':
             ready = true;
-            showToast(manualStopOnly() ? 'Gemini voice is listening. Tap Stop to interrupt a reply.'
-                                       : 'Gemini voice is listening in this chat.', 'info');
+            micMonitor = monitorMic(mediaStream.getAudioTracks()[0]);
+            flash(manualStopOnly() ? 'Gemini voice connected. Tap Stop to interrupt a reply.'
+                                   : 'Gemini voice connected. The mic menu shows incoming audio.', 'info');
+            break;
+        case 'mic_level':
+            micMonitor?.update(msg);
             break;
         case 'notice':
             showToast(msg.msg, 'warning');

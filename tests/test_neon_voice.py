@@ -2,6 +2,10 @@
 import base64
 import io
 import json
+from pathlib import Path
+import queue
+import shutil
+import subprocess
 import wave
 from unittest.mock import MagicMock, patch
 
@@ -10,9 +14,30 @@ import pytest
 
 from core.chat.llm_providers.base import LLMResponse
 from core.chat.llm_providers.gemini import GeminiProvider, GeminiError
+from core.conversation.browser_source import BrowserConversationSource
 from core.conversation.neon import NeonTurn, LABEL, MODEL, SPEECH_MODEL, DEFAULT_STYLE
 from core.conversation.manager import ConversationManager
 from core.stt.stt_null import NullWhisperClient
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_capture_mixes_desktop_channels_and_preserves_mono():
+    script = Path(__file__).parent / "js" / "conv-capture.test.mjs"
+    subprocess.run(["node", str(script)], check=True, timeout=15)
+
+
+def test_gemini_meter_reports_peak_and_speech_then_resets():
+    sent = queue.Queue()
+    gate = MagicMock()
+    gate.is_speech.side_effect = [True] + [False] * 9
+    src = BrowserConversationSource(MagicMock(neon_chat="test"), gate, sent.put)
+    src.start()
+    try:
+        src.push_pcm(b"\x00\x80" + bytes(10 * 1024 - 2))
+        assert sent.get(timeout=2) == {"type": "mic_level", "peak": 32768, "speech": True}
+        assert sent.get(timeout=2) == {"type": "mic_level", "peak": 0, "speech": False}
+    finally:
+        src.close()
 
 
 def _provider():

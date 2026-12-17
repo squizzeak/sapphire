@@ -12,9 +12,19 @@ class ConvCaptureProcessor extends AudioWorkletProcessor {
         this._len = 0;
     }
     process(inputs) {
-        const ch = inputs[0] && inputs[0][0];
+        const channels = inputs[0];
+        const ch = channels?.[0];
         if (ch && ch.length) {
-            this._bufs.push(new Float32Array(ch)); // copy — the input buffer is reused
+            // A mono request is a preference. Some desktop interfaces deliver
+            // stereo with the microphone on the right channel only.
+            const mono = new Float32Array(ch); // input buffers are reused
+            if (channels.length > 1) {
+                for (let i = 0; i < mono.length; i++) {
+                    for (let c = 1; c < channels.length; c++) mono[i] += channels[c][i];
+                    mono[i] /= channels.length;
+                }
+            }
+            this._bufs.push(mono);
             this._len += ch.length;
             if (this._len >= BATCH_SAMPLES) {
                 const out = new Float32Array(this._len);

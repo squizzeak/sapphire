@@ -50,6 +50,11 @@ export const chatMode = {
                                     <div class="conv-seg" style="margin-top:8px">
                                         <button type="button" data-conv="neon">Gemini voice · browser mic</button>
                                     </div>
+                                    <div id="gemini-mic" hidden>
+                                        <div class="mic-flyout-label"></div>
+                                        <meter aria-label="Microphone level received by Sapphire" value="0"></meter>
+                                        <div class="mic-status"></div>
+                                    </div>
                                     <div class="neon-note">Sends voice messages to Gemini 4 Neon. Chat saves the transcript. Flash TTS speaks replies in Sulafat’s voice. Google can retain audio.</div>
                                 </div>
                             </div>
